@@ -132,6 +132,56 @@ export class VaultChatPlugin extends Plugin {
 
   getProvider(pid) { return this.providers().find((p) => p.id === pid) || null; }
 
+  /* ----------------------------- API keys ----------------------------- */
+  // With Obsidian 1.11.4+, API keys live in Obsidian's secret storage (on this device, outside
+  // the vault); data.json keeps only the secret's id. Older versions keep the key in data.json.
+
+  secretStore() {
+    const ss = /** @type {any} */ (this.app).secretStorage;
+    return ss && typeof ss.getSecret === 'function' && typeof ss.setSecret === 'function' ? ss : null;
+  }
+
+  secretIdFor(ep) {
+    return `vault-chat-${String(ep.id || 'server').toLowerCase().replace(/[^a-z0-9-]+/g, '-')}`.slice(0, 64);
+  }
+
+  /** The API key of an OpenAI-compatible endpoint ('' when none). */
+  endpointKey(ep) {
+    if (ep.secretId) {
+      const ss = this.secretStore();
+      return ss ? String(ss.getSecret(ep.secretId) || '') : '';
+    }
+    return String(ep.apiKey || '');
+  }
+
+  /** Store an endpoint's API key: in secret storage when available, otherwise in data.json. */
+  async setEndpointKey(ep, value) {
+    const v = String(value || '').trim();
+    const ss = this.secretStore();
+    if (ss) {
+      const id = ep.secretId || this.secretIdFor(ep);
+      ss.setSecret(id, v);
+      ep.secretId = id;
+      ep.apiKey = '';
+    } else {
+      ep.apiKey = v;
+    }
+    await this.saveSettings();
+  }
+
+  /** Move a key that is still in data.json into secret storage. */
+  async moveKeyToSecretStorage(ep) {
+    if (!this.secretStore() || !ep.apiKey) return false;
+    await this.setEndpointKey(ep, ep.apiKey);
+    return true;
+  }
+
+  /** Forget an endpoint's stored key (when the endpoint is removed). */
+  forgetEndpointKey(ep) {
+    const ss = this.secretStore();
+    if (ss && ep.secretId) { try { ss.setSecret(ep.secretId, ''); } catch (_) { /* gone */ } }
+  }
+
   /** Provider + model name for a ref, or throws a readable error. */
   resolveRef(ref, role) {
     const { pid, model } = parseRef(ref);

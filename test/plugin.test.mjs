@@ -119,3 +119,25 @@ test('reranking with a chat model reorders, and failures keep the order', async 
   const fallback = await p.search('notes', 3);
   assert.equal(fallback.length, 3);
 });
+
+test('API keys go to secret storage when Obsidian has it, and can be moved there', async () => {
+  const app = fakeApp();
+  const secrets = new Map();
+  const p = await makePlugin(app);
+  const ep = { id: 'oai-1a2b', apiKey: 'plain-key' };
+  p.settings.openaiEndpoints = [ep];
+  assert.equal(p.endpointKey(ep), 'plain-key', 'old versions: key from data.json');
+  await p.setEndpointKey(ep, 'k2');
+  assert.equal(ep.apiKey, 'k2', 'no secret storage: stays in data.json');
+  app.secretStorage = { getSecret: (id) => secrets.get(id) ?? null, setSecret: (id, v) => { if (!/^[a-z0-9-]+$/.test(id)) throw new Error('bad id'); secrets.set(id, v); } };
+  assert.equal(await p.moveKeyToSecretStorage(ep), true);
+  assert.equal(ep.apiKey, '');
+  assert.equal(ep.secretId, 'vault-chat-oai-1a2b');
+  assert.equal(secrets.get('vault-chat-oai-1a2b'), 'k2');
+  assert.equal(p.endpointKey(ep), 'k2');
+  await p.setEndpointKey(ep, 'k3');
+  assert.equal(p.endpointKey(ep), 'k3');
+  p.forgetEndpointKey(ep);
+  assert.equal(p.endpointKey(ep), '');
+  assert.equal(p.secretIdFor({ id: 'My Server!' }), 'vault-chat-my-server-');
+});

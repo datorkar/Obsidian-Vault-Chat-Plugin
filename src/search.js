@@ -446,10 +446,25 @@ export function fuseRankings({ vec, kw, relevance = 'off', kwWeight = 1, limit =
   }
   const fused = rrf([vecKeep, kwKeep], { weights: [1, kwWeight] });
   if (linkBoost > 0 && pathOf && linkGraph && fused.size) {
+    // Seeds: the best match and others nearly as good (at most 3 files). Each linked file gets a
+    // lift proportional to its strongest seed's score, so a weak match can't promote its links
+    // and a linked note only overtakes matches that were already close to it.
     const ranked = [...fused.entries()].sort((a, b) => b[1] - a[1]);
-    const seeds = [...new Set(ranked.slice(0, 3).map(([i]) => pathOf(i)))];
-    const near = linkNeighbors(seeds, linkGraph);
-    if (near.size) for (const [i, s] of fused) if (near.has(pathOf(i))) fused.set(i, s + linkBoost / 61);
+    const top = ranked[0][1];
+    const seedScore = new Map();
+    for (const [i, sc] of ranked) {
+      if (sc < top * 0.75 || seedScore.size >= 3) break;
+      const p = pathOf(i);
+      if (!seedScore.has(p)) seedScore.set(p, sc);
+    }
+    const lift = new Map();
+    for (const [seed, sc] of seedScore) {
+      for (const n of linkNeighbors([seed], linkGraph)) lift.set(n, Math.max(lift.get(n) || 0, sc));
+    }
+    for (const [i, s] of fused) {
+      const l = lift.get(pathOf(i));
+      if (l && !seedScore.has(pathOf(i))) fused.set(i, s + linkBoost * 0.2 * l);
+    }
   }
   const ids = [...fused.entries()].sort((a, b) => b[1] - a[1] || a[0] - b[0]).map(([i]) => i).slice(0, limit);
   return { ids, fused, stats };

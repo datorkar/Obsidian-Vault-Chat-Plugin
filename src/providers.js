@@ -295,7 +295,7 @@ export class OpenAIProvider {
     try { return new URL(this.base).host; } catch (_) { return 'OpenAI-compatible'; }
   }
   get base() { return normalizeUrl(this.ep.baseUrl); }
-  get key() { return String(this.ep.apiKey || '').trim(); }
+  get key() { return this.plugin.endpointKey(this.ep).trim(); }
   get local() { return isLocalUrl(this.base); }
   /** Any URL works; the API key is optional (sent only when filled in). */
   get usable() { return !!this.base; }

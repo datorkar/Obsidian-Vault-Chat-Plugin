@@ -4,8 +4,8 @@ Chat with your whole Obsidian vault (notes, canvases and PDFs) using local model
 
 ## How it works
 1. Every Markdown note, canvas and PDF is split into chunks and embedded with an embedding model (local by default).
-2. The index is saved to `.obsidian/plugins/vault-chat-ollama/index.json` and kept up to date as you edit.
-3. When you ask a question, the most relevant chunks (plus, optionally, what's in the open window) are sent to your chat model, which answers with citations like [1]. Each [1] in the answer links to its source.
+2. The index is saved to `.obsidian/plugins/vault-chat-ollama/` (`index.json` for the text, `index.bin` for the vectors) and kept up to date as you edit.
+3. When you ask a question, the plugin finds the best chunks by meaning **and** by keywords (plus, optionally, what's in the open window) and sends them to your chat model, which answers with citations like [1]. Each [1] in the answer links to its source.
 
 ## Setup
 1. Install Ollama and pull at least one chat model and one embedding model, for example:
@@ -13,7 +13,7 @@ Chat with your whole Obsidian vault (notes, canvases and PDFs) using local model
    ollama pull qwen3:8b
    ollama pull nomic-embed-text
    ```
-2. Copy the `vault-chat-ollama` folder into `<your vault>/.obsidian/plugins/`.
+2. Put `main.js`, `manifest.json` and `styles.css` (from the latest release, or this repository) into `<your vault>/.obsidian/plugins/vault-chat-ollama/`. Or install it with the BRAT plugin from this repository.
 3. In Obsidian: Settings → Community plugins → turn off Restricted mode if needed → enable **Vault Chat**.
 4. **Required:** open the plugin settings. The Ollama address is filled in for this computer (`http://127.0.0.1:11434`); change it if Ollama runs elsewhere. Under **Models**, choose a **Chat model** and an **Embedding model** from the models it finds.
 5. Indexing starts as soon as both are chosen. Open the chat with the chat bubble in the left ribbon (or "Vault Chat: Open chat").
@@ -57,6 +57,8 @@ To make the first index faster:
 - **Fewer, larger chunks** (for example 2000 characters) mean fewer excerpts to embed, at some cost to precision. Rebuild the index after changing it.
 - If Ollama runs on another machine, run indexing while that machine isn't busy with chat.
 
+The saved index is compact: vectors are stored as 8-bit numbers in `index.bin`, about a quarter of the size of full precision, with practically the same results (**Compact index** in settings switches to exact 32-bit vectors). An older `index.json` from version 1.25 or earlier is converted the first time it loads.
+
 ## Canvases and PDFs
 - **Canvases** (on by default): text cards, group names, note cards, web links and connections ("Pi-hole → Server (runs on)") are indexed. With "Include open window" on, the open canvas is sent to the chat, along with images placed on it. With **Allow edits** on, the model can create canvases and add, edit, move, connect, disconnect and delete cards and groups (see the canvas tools below). Deleting a group removes only its frame; the cards stay.
 - **Automatic sizes on canvases:** cards are sized to their content when the model creates or changes them:
@@ -74,6 +76,36 @@ For each message, the plugin sends only the parts of your vault that matter for 
 - **No crowding:** **Excerpts per note** (default 3) keeps one long note from filling the context, and neighbouring excerpts from the same note are merged into one.
 - **Include open window** sends what you're looking at: the open note, canvas, base, PDF or image. It also sends any **text you've selected** in a note, or **cards you've selected** on a canvas, marked as what you're asking about, with card ids so the model can act on them directly. With cards selected, only their images are included.
 - The open window is only sent when the message is about it: you've selected something, you refer to it ("this note", "these cards", "the selection"), it matches the question, or you name it. Otherwise the model just gets its name and can read it with a tool if needed.
+
+## Finding the right notes
+Search combines two kinds of matches into one ranking:
+- **Semantic** (embeddings): finds notes that mean the same thing in other words.
+- **Keyword** (BM25): finds exact words that embeddings tend to miss: names, tags, acronyms, console variables and identifiers like `BP_DoorActor`, `r.Streaming.PoolSize` or `MF_TriplanarProjection`. Compound names also match their parts (`BP_DoorActor` matches "door actor"). Turn it off or change its weight under **Retrieval → Keyword search**.
+- **Follow links** gives notes that link to, or are linked from, the best matches a small lift.
+- An optional **Reranking model** reorders the best candidates. A dedicated reranker (for example `bge-reranker` on llama.cpp server, vLLM or Infinity, using their `/rerank` endpoint) is fast and precise. Any chat model also works, at the cost of one extra call per question. If reranking fails, the normal order is used.
+
+### Narrowing a search
+Type filters into your message and the vault search only looks there:
+- `folder:Projects` or `folder:"Work notes"` (also `in:`)
+- `tag:#client` (nested tags count: `#client` matches `#client/acme`; several `tag:` must all match)
+- `after:2026-01-01`, `after:30d`, `before:2w` (also `since:` and `until:`; compared with the file's modified date)
+- `kind:pdf` (`note`, `canvas`, `pdf`, `image`, `base`)
+
+The model can filter too: `search_vault` takes `folder`, `tag`, `after`, `before` and `property` (for example `{"status": "active"}`).
+
+### Mentioning notes and folders
+Type `@` in the chat box to pick a note or folder:
+- `@[[Note]]` sends that note in full with your message (up to a share of the context budget), numbered as a source.
+- `@Folder/` limits the vault search to that folder.
+
+## Saved chats
+Conversations are saved as you go (under the plugin folder, not in your notes). The **history** button in the chat panel lists them: search, reopen and continue a chat, rename it, save it as a note, or delete it. Reopened chats keep their sources and clickable citations. **Save chat as note** (the download button) writes the conversation as Markdown, with cited sources as links, into the folder set under **Chats** in settings (default `Vault Chat`). Turn saving off, or change how many chats are kept (default 200), in settings.
+
+## Working with selected text
+Select text in a note and right-click (or use the command palette):
+- **Ask about selection** puts the passage in the chat box for your question.
+- **Explain**, **Summarize** and **Find related notes** send it to the chat straight away.
+- **Rewrite selection…** opens a small window: pick a preset (clearer, shorter, fix spelling and grammar, more formal or casual, bullet list, translate to English) or write your own instruction, then **Replace selection**, **Insert below** or **Copy**.
 
 ## Thinking
 For models that can reason before answering (Qwen3/Qwen3.5, Gemma 4, DeepSeek-R1, gpt-oss and others), a **Thinking** toggle appears in the chat panel. It's hidden for models that can't think.
@@ -137,7 +169,7 @@ Images over the size limit (10 MB by default) are skipped.
 The reading tools always work (the web tools when **Web search** is on); the others need **Allow edits**, and each group can be turned off in settings. `?` marks an optional parameter. The full definitions, with every parameter type and description, are in Obsidian via **Show the tools the model can use** (command palette) or **Tool list** in settings.
 
 ### Reading
-- `search_vault(query)` — Semantic search of notes, canvases and PDFs; returns paths and snippets. Example: `{"query":"project deadlines"}`
+- `search_vault(query, folder?, tag?, after?, before?, property?)` — Search notes, canvases and PDFs by meaning and keywords; returns paths and snippets. Optional filters narrow it down. Example: `{"query":"project deadlines","folder":"Work"}`
 - `read_note(path)` — Read a note, canvas (shows card ids), base (YAML) or PDF. Example: `{"path":"Projects/Plan.md"}`
 - `list_notes(folder?)` — List the folders and files inside a folder. Example: `{"folder":"Projects"}`
 
@@ -216,6 +248,22 @@ If it still struggles: use a model with good tool support (`qwen3:8b` or larger 
 - **Rebuild index from scratch** — use after changing chunk size.
 - **Show the tools the model can use** — the full tool list with every parameter.
 - **Show recent tool calls** — the last 100 tool calls with arguments and results, to see what went wrong.
+- **Selection: Ask about selection / Explain / Summarize / Find related notes / Rewrite selection…** — for selected text in a note (also in the right-click menu).
+
+## API keys
+API keys for other model servers are kept in Obsidian's secure storage (Obsidian 1.11.4 or later): on this device, outside your vault, so they don't travel with vault sync or backups. Enter the key again on each device. A key saved by an older version stays in `data.json` until you press **Move to secure storage** next to it. On older Obsidian versions keys are stored unencrypted in `data.json`.
+
+## Development
+The source is in `src/` (ES modules); `main.js` is generated from it.
+```
+npm install
+npm run build     # src/ → main.js
+npm run dev       # rebuild on change
+npm test          # unit tests (node:test)
+npm run check     # type check (TypeScript over JSDoc)
+npm run bench     # retrieval benchmark on bench/vault (needs Ollama + nomic-embed-text; --fake without)
+```
+To release: `npm version 1.27.0` (updates `manifest.json` and `versions.json`), add a `## 1.27.0` section to `CHANGELOG.md`, then push the tag: the release workflow attaches `main.js`, `manifest.json` and `styles.css`.
 
 ## Tips
 - Exclude folders like `Templates` or archives in settings.

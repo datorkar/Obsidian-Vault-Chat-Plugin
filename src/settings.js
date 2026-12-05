@@ -209,6 +209,7 @@ export class VaultChatSettingTab extends PluginSettingTab {
       const head = new Setting(box).setName(ep.name || 'Provider');
       head.addText((t) => t.setPlaceholder('Name').setValue(ep.name || '').onChange(async (v) => { ep.name = v.trim(); await p.saveSettings(); }));
       head.addExtraButton((b) => b.setIcon('trash').setTooltip('Remove').onClick(async () => {
+        p.forgetEndpointKey(ep);
         s.openaiEndpoints.splice(i, 1);
         await p.saveSettings();
         await this.refreshAll();
@@ -220,8 +221,22 @@ export class VaultChatSettingTab extends PluginSettingTab {
         onSave: async (v) => { ep.baseUrl = normalizeUrl(v); await p.saveSettings(); },
       });
       const key = new Setting(box).setName('API key');
-      this.field(key, { value: ep.apiKey, placeholder: 'optional', password: true, onSave: async (v) => { ep.apiKey = v; await p.saveSettings(); } });
-      this.statusDesc(key, ep.id, 'Optional. Only needed if the server asks for one.');
+      const secure = !!p.secretStore();
+      this.field(key, { value: p.endpointKey(ep), placeholder: 'optional', password: true, onSave: async (v) => { await p.setEndpointKey(ep, v); } });
+      const plain = !!ep.apiKey;
+      const keyNote = plain && secure
+        ? 'Optional. ⚠️ This key is stored as plain text in data.json, which syncs with your vault. Move it to Obsidian\'s secure storage (kept on this device only: enter it again on your other devices).'
+        : plain ? 'Optional. ⚠️ Stored as plain text in data.json. Obsidian 1.11.4 or later keeps keys in secure storage instead.'
+          : ep.secretId ? 'Optional. Kept in Obsidian\'s secure storage on this device (not in your vault).'
+            : 'Optional. Only needed if the server asks for one.' + (secure ? ' Kept in Obsidian\'s secure storage, not in your vault.' : '');
+      this.statusDesc(key, ep.id, keyNote);
+      if (plain && secure) {
+        key.addButton((b) => b.setButtonText('Move to secure storage').onClick(async () => {
+          await p.moveKeyToSecretStorage(ep);
+          new Notice('Vault chat: API key moved to secure storage.');
+          this.display();
+        }));
+      }
       this.field(new Setting(box).setName('Extra model names').setDesc('Optional, comma separated. For servers that don\'t list their models.'), {
         value: ep.extraModels, placeholder: 'model-a, model-b',
         onSave: async (v) => { ep.extraModels = v; await p.saveSettings(); },
@@ -241,7 +256,7 @@ export class VaultChatSettingTab extends PluginSettingTab {
       }));
 
     new Setting(containerEl).setName('Reload models')
-      .setDesc('Load the model lists again, e.g. after installing a model. Any API keys are stored unencrypted in .obsidian/plugins/vault-chat-ollama/data.json.')
+      .setDesc('Load the model lists again, e.g. after installing a model.' + (p.secretStore() ? '' : ' API keys are stored unencrypted in .obsidian/plugins/vault-chat-ollama/data.json (Obsidian 1.11.4+ keeps them in secure storage).'))
       .addButton((b) => b.setButtonText(this.refreshing ? 'Loading…' : 'Reload').setCta().setDisabled(!!this.refreshing).onClick(() => this.refreshAll()));
   }
 

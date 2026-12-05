@@ -1421,7 +1421,7 @@ var _OpenAIProvider = class _OpenAIProvider {
     return normalizeUrl(this.ep.baseUrl);
   }
   get key() {
-    return String(this.ep.apiKey || "").trim();
+    return this.plugin.endpointKey(this.ep).trim();
   }
   get local() {
     return isLocalUrl(this.base);
@@ -3180,10 +3180,20 @@ function fuseRankings({ vec, kw, relevance = "off", kwWeight = 1, limit = 50, pa
   const fused = rrf([vecKeep, kwKeep], { weights: [1, kwWeight] });
   if (linkBoost > 0 && pathOf && linkGraph && fused.size) {
     const ranked = [...fused.entries()].sort((a, b) => b[1] - a[1]);
-    const seeds = [...new Set(ranked.slice(0, 3).map(([i]) => pathOf(i)))];
-    const near = linkNeighbors(seeds, linkGraph);
-    if (near.size) {
-      for (const [i, s] of fused) if (near.has(pathOf(i))) fused.set(i, s + linkBoost / 61);
+    const top = ranked[0][1];
+    const seedScore = /* @__PURE__ */ new Map();
+    for (const [i, sc] of ranked) {
+      if (sc < top * 0.75 || seedScore.size >= 3) break;
+      const p = pathOf(i);
+      if (!seedScore.has(p)) seedScore.set(p, sc);
+    }
+    const lift = /* @__PURE__ */ new Map();
+    for (const [seed, sc] of seedScore) {
+      for (const n of linkNeighbors([seed], linkGraph)) lift.set(n, Math.max(lift.get(n) || 0, sc));
+    }
+    for (const [i, s] of fused) {
+      const l = lift.get(pathOf(i));
+      if (l && !seedScore.has(pathOf(i))) fused.set(i, s + linkBoost * 0.2 * l);
     }
   }
   const ids = [...fused.entries()].sort((a, b) => b[1] - a[1] || a[0] - b[0]).map(([i]) => i).slice(0, limit);
@@ -6783,6 +6793,7 @@ var _VaultChatSettingTab = class _VaultChatSettingTab extends import_obsidian8.P
         await p.saveSettings();
       }));
       head.addExtraButton((b) => b.setIcon("trash").setTooltip("Remove").onClick(async () => {
+        p.forgetEndpointKey(ep);
         s.openaiEndpoints.splice(i, 1);
         await p.saveSettings();
         await this.refreshAll();
@@ -6798,11 +6809,20 @@ var _VaultChatSettingTab = class _VaultChatSettingTab extends import_obsidian8.P
         }, "onSave")
       });
       const key = new import_obsidian8.Setting(box).setName("API key");
-      this.field(key, { value: ep.apiKey, placeholder: "optional", password: true, onSave: /* @__PURE__ */ __name(async (v) => {
-        ep.apiKey = v;
-        await p.saveSettings();
+      const secure = !!p.secretStore();
+      this.field(key, { value: p.endpointKey(ep), placeholder: "optional", password: true, onSave: /* @__PURE__ */ __name(async (v) => {
+        await p.setEndpointKey(ep, v);
       }, "onSave") });
-      this.statusDesc(key, ep.id, "Optional. Only needed if the server asks for one.");
+      const plain = !!ep.apiKey;
+      const keyNote = plain && secure ? "Optional. \u26A0\uFE0F This key is stored as plain text in data.json, which syncs with your vault. Move it to Obsidian's secure storage (kept on this device only: enter it again on your other devices)." : plain ? "Optional. \u26A0\uFE0F Stored as plain text in data.json. Obsidian 1.11.4 or later keeps keys in secure storage instead." : ep.secretId ? "Optional. Kept in Obsidian's secure storage on this device (not in your vault)." : "Optional. Only needed if the server asks for one." + (secure ? " Kept in Obsidian's secure storage, not in your vault." : "");
+      this.statusDesc(key, ep.id, keyNote);
+      if (plain && secure) {
+        key.addButton((b) => b.setButtonText("Move to secure storage").onClick(async () => {
+          await p.moveKeyToSecretStorage(ep);
+          new import_obsidian8.Notice("Vault chat: API key moved to secure storage.");
+          this.display();
+        }));
+      }
       this.field(new import_obsidian8.Setting(box).setName("Extra model names").setDesc("Optional, comma separated. For servers that don't list their models."), {
         value: ep.extraModels,
         placeholder: "model-a, model-b",
@@ -6824,7 +6844,7 @@ var _VaultChatSettingTab = class _VaultChatSettingTab extends import_obsidian8.P
       await p.saveSettings();
       this.display();
     }));
-    new import_obsidian8.Setting(containerEl).setName("Reload models").setDesc("Load the model lists again, e.g. after installing a model. Any API keys are stored unencrypted in .obsidian/plugins/vault-chat-ollama/data.json.").addButton((b) => b.setButtonText(this.refreshing ? "Loading\u2026" : "Reload").setCta().setDisabled(!!this.refreshing).onClick(() => this.refreshAll()));
+    new import_obsidian8.Setting(containerEl).setName("Reload models").setDesc("Load the model lists again, e.g. after installing a model." + (p.secretStore() ? "" : " API keys are stored unencrypted in .obsidian/plugins/vault-chat-ollama/data.json (Obsidian 1.11.4+ keeps them in secure storage).")).addButton((b) => b.setButtonText(this.refreshing ? "Loading\u2026" : "Reload").setCta().setDisabled(!!this.refreshing).onClick(() => this.refreshAll()));
   }
   renderModelsSection(containerEl) {
     const p = this.plugin;
@@ -7215,6 +7235,57 @@ var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian9.Plugin {
   }
   getProvider(pid) {
     return this.providers().find((p) => p.id === pid) || null;
+  }
+  /* ----------------------------- API keys ----------------------------- */
+  // With Obsidian 1.11.4+, API keys live in Obsidian's secret storage (on this device, outside
+  // the vault); data.json keeps only the secret's id. Older versions keep the key in data.json.
+  secretStore() {
+    const ss = (
+      /** @type {any} */
+      this.app.secretStorage
+    );
+    return ss && typeof ss.getSecret === "function" && typeof ss.setSecret === "function" ? ss : null;
+  }
+  secretIdFor(ep) {
+    return `vault-chat-${String(ep.id || "server").toLowerCase().replace(/[^a-z0-9-]+/g, "-")}`.slice(0, 64);
+  }
+  /** The API key of an OpenAI-compatible endpoint ('' when none). */
+  endpointKey(ep) {
+    if (ep.secretId) {
+      const ss = this.secretStore();
+      return ss ? String(ss.getSecret(ep.secretId) || "") : "";
+    }
+    return String(ep.apiKey || "");
+  }
+  /** Store an endpoint's API key: in secret storage when available, otherwise in data.json. */
+  async setEndpointKey(ep, value) {
+    const v = String(value || "").trim();
+    const ss = this.secretStore();
+    if (ss) {
+      const id = ep.secretId || this.secretIdFor(ep);
+      ss.setSecret(id, v);
+      ep.secretId = id;
+      ep.apiKey = "";
+    } else {
+      ep.apiKey = v;
+    }
+    await this.saveSettings();
+  }
+  /** Move a key that is still in data.json into secret storage. */
+  async moveKeyToSecretStorage(ep) {
+    if (!this.secretStore() || !ep.apiKey) return false;
+    await this.setEndpointKey(ep, ep.apiKey);
+    return true;
+  }
+  /** Forget an endpoint's stored key (when the endpoint is removed). */
+  forgetEndpointKey(ep) {
+    const ss = this.secretStore();
+    if (ss && ep.secretId) {
+      try {
+        ss.setSecret(ep.secretId, "");
+      } catch (_) {
+      }
+    }
   }
   /** Provider + model name for a ref, or throws a readable error. */
   resolveRef(ref, role) {
