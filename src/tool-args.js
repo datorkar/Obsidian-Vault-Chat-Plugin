@@ -230,7 +230,8 @@ export function insertUnderHeading(text, heading, addition) {
   const before = lines.slice(0, at);
   const after = lines.slice(at);
   const glue = isItem(before[before.length - 1]) && isItem(add.split('\n')[0]) ? [] : [''];
-  return [...before, ...glue, add, ...(after.length ? [''] : []), ...after].join('\n')
+  // Only separate from what follows when something follows (not just the file's final newline).
+  return [...before, ...glue, add, ...(after.some((l) => l.trim()) ? [''] : []), ...after].join('\n')
     .replace(/\n{3,}/g, '\n\n');
 }
 
