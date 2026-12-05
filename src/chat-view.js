@@ -7,6 +7,7 @@ import { OllamaSetupModal, canOfferOllamaSetup } from './installer.js';
 import { mimeFromB64, parseRef } from './providers.js';
 import { toolReference } from './tool-args.js';
 import { VaultTools } from './vault-tools.js';
+import { parseInlineFilters } from './search.js';
 
 /* ------------------------------ chat view ------------------------------ */
 
@@ -387,9 +388,12 @@ export class ChatView extends ItemView {
     let hits = Object.assign([], { meta: null });
     if (p.stats().files && (this.useVault || p.settings.includeActiveNote)) {
       // Use the last user turn too, so short follow-up questions still retrieve sensibly.
-      const prev = this.history.filter((m) => m.role === 'user').slice(-1).map((m) => m.content);
-      const q = prev.length && question.length < 80 ? `${prev[0]}\n${question}` : question;
-      hits = await p.search(q, Number(p.settings.topK), { relevance, perNote: Number(p.settings.maxPerNote) || 0 });
+      const prev = this.history.filter((m) => m.role === 'user').slice(-1).map((m) => parseInlineFilters(m.content).query);
+      // folder:, tag:, after:, before:, kind: in the message narrow the search.
+      const { query: asked, filters } = parseInlineFilters(question);
+      const q = prev.length && asked.length < 80 ? `${prev[0]}\n${asked}` : asked;
+      hits = await p.search(q, Number(p.settings.topK), { relevance, perNote: Number(p.settings.maxPerNote) || 0, filters });
+      if (filters) parts.push(`(Vault excerpts are limited to: ${Object.entries(filters).map(([k, v]) => `${k} ${[].concat(v).join(', ')}`).join('; ')}.)`);
     }
 
     let activeRelevant = false;

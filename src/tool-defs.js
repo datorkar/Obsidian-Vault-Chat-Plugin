@@ -35,9 +35,14 @@ export function withExample(def, example) {
 }
 
 export const READ_TOOLS = [
-  withExample(tool('search_vault', 'Semantic search of notes, canvases and PDFs; returns paths and snippets', {
+  withExample(tool('search_vault', 'Search notes, canvases and PDFs by meaning and keywords; returns paths and snippets. Optional filters narrow it down', {
     query: S('Keywords or a question'),
-  }, ['query']), { query: 'project deadlines' }),
+    folder: S('Only in this folder'),
+    tag: S('Only notes with this tag'),
+    after: S('Modified after: 2024-05-01 or 7d/2w/3m'),
+    before: S(),
+    property: Obj('Only notes whose properties match, e.g. {"status": "active"}'),
+  }, ['query']), { query: 'project deadlines', folder: 'Work' }),
   withExample(tool('read_note', 'Read a note, canvas (shows card ids), base (YAML) or PDF', {
     path: S('Vault path, e.g. "Projects/Plan.md"'),
   }, ['path']), { path: 'Projects/Plan.md' }),

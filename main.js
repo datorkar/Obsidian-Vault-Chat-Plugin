@@ -712,7 +712,7 @@ var import_obsidian6 = require("obsidian");
 
 // src/constants.js
 var VIEW_TYPE = "vault-chat-ollama-view";
-var INDEX_VERSION = 1;
+var INDEX_VERSION = 2;
 var EMBED_BATCH = 32;
 var DEFAULT_SYSTEM_PROMPT = "Answer questions about the user's Obsidian vault. Excerpts and tool results are numbered like [1]; after each statement that uses one, cite its number. Only cite what you actually used. If they don't contain the answer, say so, then answer from general knowledge if useful, saying which is which. Use Markdown.";
 var OLD_DEFAULT_PROMPTS = [
@@ -733,6 +733,17 @@ var DEFAULT_SETTINGS = {
   quickFirst: true,
   // big first runs: index names and properties first, contents after
   topK: 8,
+  keywordSearch: true,
+  // hybrid search: keyword (BM25) matches join the semantic ones
+  keywordWeight: 1,
+  // weight of keyword matches in the combined ranking (0–2)
+  linkBoost: 0.5,
+  // lift notes linked to/from the best matches (0 = off)
+  rerankModel: "",
+  // optional reranking model, applied to the best candidates
+  rerankCandidates: 30,
+  indexQuantize: "int8",
+  // how vectors are saved: 'int8' (4× smaller) or 'f32' (exact)
   maxContextChars: 12e3,
   relevance: "balanced",
   // 'strict' | 'balanced' | 'off': only send excerpts that stand out for this question
@@ -1466,6 +1477,36 @@ var _OpenAIProvider = class _OpenAIProvider {
     const data = (r.json.data || []).slice().sort((a, b) => (a.index || 0) - (b.index || 0));
     if (data.length !== texts.length) throw new Error(`${this.name} returned ${data.length} embeddings for ${texts.length} texts.`);
     return data.map((d) => d.embedding);
+  }
+  /**
+   * Rerank documents for a query with a reranking model (llama.cpp server, vLLM, Infinity,
+   * LocalAI, TEI-compatible …): POST {base}/rerank. Returns relevance scores in document order.
+   */
+  async rerank(model, query, documents) {
+    const body = JSON.stringify({ model, query, documents, top_n: documents.length, return_documents: false });
+    const urls = [this.base + "/rerank"];
+    if (/\/v1$/.test(this.base)) urls.push(this.base.replace(/\/v1$/, "") + "/rerank");
+    let last = null;
+    for (const url of urls) {
+      const r = await (0, import_obsidian2.requestUrl)({ url, method: "POST", contentType: "application/json", headers: this.headers(), body, throw: false });
+      if (r.status === 404) {
+        last = r;
+        continue;
+      }
+      if (r.status < 200 || r.status >= 300) {
+        let j = null;
+        try {
+          j = r.json;
+        } catch (_) {
+        }
+        throw new Error(apiErrorMessage(this.name, r.status, errorText(j, r.text)));
+      }
+      const results = r.json && (r.json.results || r.json.data) || [];
+      const scores = new Array(documents.length).fill(-Infinity);
+      for (const x of results) if (x && Number.isInteger(x.index) && x.index < documents.length) scores[x.index] = Number(x.relevance_score ?? x.score ?? 0);
+      return scores;
+    }
+    throw new Error(`${this.name} has no rerank endpoint (HTTP ${last ? last.status : "?"} for /rerank).`);
   }
   toWire(messages) {
     return messages.map((m) => {
@@ -2468,6 +2509,533 @@ Turned off in settings: ${off.join(", ")}` : "");
 __name(_ToolListModal, "ToolListModal");
 var ToolListModal = _ToolListModal;
 
+// src/search.js
+function fold(s) {
+  return String(s || "").toLowerCase().normalize("NFKD").replace(/[̀-ͯ]/g, "");
+}
+__name(fold, "fold");
+var TOKEN_RE = /[\p{L}\p{N}][\p{L}\p{N}_'’.-]*[\p{L}\p{N}]|[\p{L}\p{N}]/gu;
+var CJK_RE = /[぀-ヿ㐀-鿿가-힯]/;
+function stem(w) {
+  if (w.length <= 4 || /\d/.test(w)) return w;
+  if (w.endsWith("ies") && w.length > 5) return w.slice(0, -3) + "y";
+  if (w.endsWith("sses")) return w.slice(0, -2);
+  if (w.endsWith("ing") && w.length > 6) return w.slice(0, -3);
+  if (w.endsWith("ed") && w.length > 5) return w.slice(0, -2);
+  if (w.endsWith("es") && /(ch|sh|x|z|ss)es$/.test(w)) return w.slice(0, -2);
+  if (w.endsWith("s") && !w.endsWith("ss") && !w.endsWith("us") && !w.endsWith("is")) return w.slice(0, -1);
+  return w;
+}
+__name(stem, "stem");
+function tokenize(text) {
+  const out = [];
+  const raw = String(text || "");
+  for (const m of raw.matchAll(TOKEN_RE)) {
+    const word = m[0];
+    if (/^[a-z0-9]+$/.test(word)) {
+      out.push(stem(word));
+      continue;
+    }
+    const f = fold(word).replace(/[’']/g, "");
+    if (CJK_RE.test(f)) {
+      const chars = [...f].filter((ch) => CJK_RE.test(ch));
+      if (chars.length === 1) out.push(chars[0]);
+      for (let i = 0; i + 1 < chars.length; i++) out.push(chars[i] + chars[i + 1]);
+      continue;
+    }
+    const whole = f.replace(/[.-]+$/, "");
+    if (!whole) continue;
+    out.push(stem(whole));
+    if (!/[_.\-’']|[a-z0-9][A-Z]|[A-Z]{2}[a-z]/.test(word)) continue;
+    const parts = word.split(/[_.\-’']+|(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/).map(fold).filter((p) => p && p !== whole);
+    if (parts.length > 1) for (const p of parts) out.push(stem(p));
+  }
+  return out;
+}
+__name(tokenize, "tokenize");
+function termCounts(text) {
+  const toks = tokenize(text);
+  const counts = /* @__PURE__ */ new Map();
+  for (const t of toks) counts.set(t, (counts.get(t) || 0) + 1);
+  return [counts, toks.length];
+}
+__name(termCounts, "termCounts");
+var _Bm25Index = class _Bm25Index {
+  /** @param {string[]} [docs] texts, keyed 0..n-1 */
+  constructor(docs = [], { k1 = 1.2, b = 0.75 } = {}) {
+    this.k1 = k1;
+    this.b = b;
+    this.termIds = /* @__PURE__ */ new Map();
+    this.postings = [];
+    this.df = [];
+    this.slotKey = [];
+    this.slotLen = [];
+    this.slotTerms = [];
+    this.slotOf = /* @__PURE__ */ new Map();
+    this.totalLen = 0;
+    this.dead = 0;
+    docs.forEach((t, i) => this.add(i, t));
+    this.setOrder(docs.map((_, i) => i));
+  }
+  get n() {
+    return this.slotOf.size;
+  }
+  get avgLen() {
+    return this.n ? this.totalLen / this.n : 0;
+  }
+  has(key) {
+    return this.slotOf.has(key);
+  }
+  /** Add (or replace) a document: its text, or [counts, length] from termCounts. */
+  add(key, text) {
+    if (this.slotOf.has(key)) this.remove(key);
+    const [counts, len] = typeof text === "string" ? termCounts(text) : text;
+    const slot = this.slotKey.length;
+    const ids = new Int32Array(counts.size);
+    let j = 0;
+    for (const [t, c] of counts) {
+      let id = this.termIds.get(t);
+      if (id === void 0) {
+        id = this.postings.length;
+        this.termIds.set(t, id);
+        this.postings.push([]);
+        this.df.push(0);
+      }
+      this.postings[id].push(slot, Math.min(c, 65535));
+      this.df[id]++;
+      ids[j++] = id;
+    }
+    this.slotKey.push(key);
+    this.slotLen.push(len);
+    this.slotTerms.push(ids);
+    this.slotOf.set(key, slot);
+    this.totalLen += len;
+    this.posOfSlot = null;
+  }
+  remove(key) {
+    const slot = this.slotOf.get(key);
+    if (slot === void 0) return;
+    for (const id of this.slotTerms[slot]) this.df[id]--;
+    this.totalLen -= this.slotLen[slot];
+    this.slotLen[slot] = -1;
+    this.slotKey[slot] = void 0;
+    this.slotTerms[slot] = null;
+    this.slotOf.delete(key);
+    this.dead++;
+    if (this.dead > 1e3 && this.dead > this.slotKey.length / 4) this.compact();
+  }
+  /** Drop dead slots: renumber the live ones and filter every posting list. */
+  compact() {
+    const remap = new Int32Array(this.slotKey.length).fill(-1);
+    const keys = [];
+    const lens = [];
+    const terms = [];
+    for (let s = 0; s < this.slotKey.length; s++) {
+      if (this.slotLen[s] < 0) continue;
+      remap[s] = keys.length;
+      keys.push(this.slotKey[s]);
+      lens.push(this.slotLen[s]);
+      terms.push(this.slotTerms[s]);
+    }
+    for (let id = 0; id < this.postings.length; id++) {
+      const p = this.postings[id];
+      const q = [];
+      for (let i = 0; i < p.length; i += 2) {
+        const ns = remap[p[i]];
+        if (ns >= 0) q.push(ns, p[i + 1]);
+      }
+      this.postings[id] = q;
+    }
+    this.slotKey = keys;
+    this.slotLen = lens;
+    this.slotTerms = terms;
+    this.slotOf = new Map(keys.map((k, i) => [k, i]));
+    this.dead = 0;
+    this.posOfSlot = null;
+  }
+  /** The keys in the order scores are returned (e.g. the flat chunk list). */
+  setOrder(keys) {
+    this.order = keys;
+    this.posOfSlot = null;
+  }
+  positions() {
+    if (!this.posOfSlot || this.posOfSlot.length !== this.slotKey.length) {
+      const pos = new Int32Array(this.slotKey.length).fill(-1);
+      this.order.forEach((k, i) => {
+        const s = this.slotOf.get(k);
+        if (s !== void 0) pos[s] = i;
+      });
+      this.posOfSlot = pos;
+    }
+    return this.posOfSlot;
+  }
+  idf(term) {
+    const id = this.termIds.get(term);
+    const df = id === void 0 ? 0 : this.df[id];
+    return Math.log(1 + (this.n - df + 0.5) / (df + 0.5));
+  }
+  /**
+   * Scores in setOrder order (0 where no query term occurs). `mask` (optional) limits scoring
+   * to positions where mask[i] is 1.
+   */
+  score(query, mask) {
+    const scores = new Float32Array(this.order.length);
+    const { k1, b } = this;
+    const avg = this.avgLen || 1;
+    const pos = this.positions();
+    for (const t of new Set(tokenize(query))) {
+      const id = this.termIds.get(t);
+      if (id === void 0 || !this.df[id]) continue;
+      const idf = this.idf(t);
+      const p = this.postings[id];
+      for (let j = 0; j < p.length; j += 2) {
+        const slot = p[j];
+        const len = this.slotLen[slot];
+        const i = pos[slot];
+        if (len < 0 || i < 0 || mask && !mask[i]) continue;
+        const tf = p[j + 1];
+        scores[i] += idf * (tf * (k1 + 1) / (tf + k1 * (1 - b + b * len / avg)));
+      }
+    }
+    return scores;
+  }
+  /** How specific a query is for this index: the sum of its terms' idf (0 when no term is known). */
+  queryWeight(query) {
+    let w = 0;
+    for (const t of new Set(tokenize(query))) {
+      const id = this.termIds.get(t);
+      if (id !== void 0 && this.df[id]) w += this.idf(t);
+    }
+    return w;
+  }
+  /**
+   * Bring the index in line with `keys` (adding missing ones with textOf(key), dropping the rest)
+   * and set the score order. Yields to the UI every `slice` added documents when `yieldFn` is
+   * given, so a first build of a large vault doesn't freeze anything. Returns false if `isStale()`
+   * became true meanwhile (a newer sync will follow).
+   */
+  /**
+   * @param {any[]} keys
+   * @param {(key: any) => string} textOf
+   * @param {{ yieldFn?: (() => Promise<any>) | null, slice?: number, isStale?: () => boolean }} [opts]
+   */
+  async sync(keys, textOf, { yieldFn = null, slice = 1e3, isStale = /* @__PURE__ */ __name(() => false, "isStale") } = {}) {
+    const want = new Set(keys);
+    for (const k of [...this.slotOf.keys()]) if (!want.has(k)) this.remove(k);
+    let added = 0;
+    for (const k of keys) {
+      if (this.slotOf.has(k)) continue;
+      this.add(k, textOf(k));
+      if (yieldFn && ++added % slice === 0) {
+        await yieldFn();
+        if (isStale()) return false;
+      }
+    }
+    this.setOrder(keys);
+    return true;
+  }
+};
+__name(_Bm25Index, "Bm25Index");
+var Bm25Index = _Bm25Index;
+function scoreVectors(q, vecs, mask) {
+  const out = new Float32Array(vecs.length);
+  const len = q.length;
+  for (let r = 0; r < vecs.length; r++) {
+    if (mask && !mask[r]) {
+      out[r] = -Infinity;
+      continue;
+    }
+    const v = vecs[r];
+    if (!v) {
+      out[r] = -Infinity;
+      continue;
+    }
+    let s = 0;
+    const n = Math.min(len, v.length);
+    for (let i = 0; i < n; i++) s += q[i] * v[i];
+    out[r] = s;
+  }
+  return out;
+}
+__name(scoreVectors, "scoreVectors");
+function topK(scores, k, { positiveOnly = false } = {}) {
+  if (k <= 0) return [];
+  const heap = [];
+  const less = /* @__PURE__ */ __name((a, b) => a[0] < b[0] || a[0] === b[0] && a[1] > b[1], "less");
+  const up = /* @__PURE__ */ __name((i) => {
+    while (i > 0) {
+      const p = i - 1 >> 1;
+      if (less(heap[i], heap[p])) {
+        [heap[i], heap[p]] = [heap[p], heap[i]];
+        i = p;
+      } else break;
+    }
+  }, "up");
+  const down = /* @__PURE__ */ __name((i) => {
+    for (; ; ) {
+      const l = 2 * i + 1;
+      const r = l + 1;
+      let m = i;
+      if (l < heap.length && less(heap[l], heap[m])) m = l;
+      if (r < heap.length && less(heap[r], heap[m])) m = r;
+      if (m === i) break;
+      [heap[i], heap[m]] = [heap[m], heap[i]];
+      i = m;
+    }
+  }, "down");
+  for (let i = 0; i < scores.length; i++) {
+    const s = scores[i];
+    if (s === -Infinity || Number.isNaN(s) || positiveOnly && s <= 0) continue;
+    const item = [s, i];
+    if (heap.length < k) {
+      heap.push(item);
+      up(heap.length - 1);
+    } else if (less(heap[0], item)) {
+      heap[0] = item;
+      down(0);
+    }
+  }
+  return heap.sort((a, b) => b[0] - a[0] || a[1] - b[1]).map((x) => x[1]);
+}
+__name(topK, "topK");
+function scoreStats(scores) {
+  const finite = Float32Array.from(scores).filter((x) => Number.isFinite(x)).sort();
+  const n = finite.length;
+  if (!n) return { n: 0, median: 0, spread: 0, best: 0, z: /* @__PURE__ */ __name(() => 0, "z") };
+  const median = finite[Math.floor(n / 2)];
+  const dev = finite.map((x) => Math.abs(x - median)).sort();
+  const spread = 1.4826 * dev[Math.floor(n / 2)] || 0;
+  const best = finite[n - 1];
+  const z = /* @__PURE__ */ __name((score) => spread > 1e-6 ? (score - median) / spread : 0, "z");
+  return { n, median, spread, best, z };
+}
+__name(scoreStats, "scoreStats");
+function rrf(lists, { k = 60, weights = [] } = {}) {
+  const out = /* @__PURE__ */ new Map();
+  lists.forEach((list, li) => {
+    const w = weights[li] == null ? 1 : weights[li];
+    list.forEach((id, rank) => out.set(id, (out.get(id) || 0) + w / (k + rank + 1)));
+  });
+  return out;
+}
+__name(rrf, "rrf");
+function linkNeighbors(seeds, resolvedLinks) {
+  const seedSet = new Set(seeds);
+  const out = /* @__PURE__ */ new Set();
+  for (const s of seedSet) for (const t of Object.keys(resolvedLinks && resolvedLinks[s] || {})) out.add(t);
+  for (const [src, targets] of Object.entries(resolvedLinks || {})) {
+    if (!targets) continue;
+    for (const s of seedSet) if (targets[s]) {
+      out.add(src);
+      break;
+    }
+  }
+  for (const s of seedSet) out.delete(s);
+  return out;
+}
+__name(linkNeighbors, "linkNeighbors");
+function parseDateFilter(v, now = Date.now()) {
+  if (v == null || v === "") return null;
+  if (typeof v === "number") return v;
+  const s = String(v).trim().toLowerCase();
+  const day = 864e5;
+  if (s === "today") {
+    const d = new Date(now);
+    d.setHours(0, 0, 0, 0);
+    return d.getTime();
+  }
+  if (s === "yesterday") {
+    const d = new Date(now);
+    d.setHours(0, 0, 0, 0);
+    return d.getTime() - day;
+  }
+  const rel = /^(\d+)\s*(d|day|days|w|week|weeks|m|month|months|y|year|years)( ago)?$/.exec(s);
+  if (rel) {
+    const n = Number(rel[1]);
+    const u = rel[2][0];
+    return now - n * (u === "d" ? day : u === "w" ? 7 * day : u === "m" ? 30 * day : 365 * day);
+  }
+  const t = Date.parse(s);
+  return Number.isNaN(t) ? null : t;
+}
+__name(parseDateFilter, "parseDateFilter");
+function normalizeFilters(f, now = Date.now()) {
+  if (!f || typeof f !== "object") return null;
+  const list = /* @__PURE__ */ __name((v) => (v == null || v === "" ? [] : Array.isArray(v) ? v : String(v).split(",")).map((x) => String(x).trim()).filter(Boolean), "list");
+  const out = {
+    folders: list(f.folder || f.folders).map((p) => p.replace(/^\/+|\/+$/g, "")).filter(Boolean),
+    tags: list(f.tag || f.tags).map((t) => t.replace(/^#/, "").toLowerCase()),
+    kinds: list(f.kind || f.kinds).map((k) => k.toLowerCase()),
+    after: parseDateFilter(f.after, now),
+    before: parseDateFilter(f.before, now),
+    dateProperty: f.dateProperty ? String(f.dateProperty) : "",
+    properties: f.property && typeof f.property === "object" && !Array.isArray(f.property) ? f.property : null
+  };
+  const any = out.folders.length || out.tags.length || out.kinds.length || out.after != null || out.before != null || out.properties;
+  return any ? out : null;
+}
+__name(normalizeFilters, "normalizeFilters");
+var INLINE_FILTER_RE = /(^|\s)(folder|in|tag|after|before|since|until|kind|type):("[^"]+"|'[^']+'|\S+)/gi;
+function parseInlineFilters(text) {
+  const f = {};
+  const query = String(text || "").replace(INLINE_FILTER_RE, (m, lead, key, raw) => {
+    const v = raw.replace(/^["']|["']$/g, "");
+    const k = key.toLowerCase();
+    if (k === "folder" || k === "in") f.folder = v;
+    else if (k === "tag") (f.tag = f.tag || []).push(v);
+    else if (k === "after" || k === "since") {
+      if (parseDateFilter(v) == null) return m;
+      f.after = v;
+    } else if (k === "before" || k === "until") {
+      if (parseDateFilter(v) == null) return m;
+      f.before = v;
+    } else if (k === "kind" || k === "type") {
+      if (!/^(note|canvas|pdf|image|base)s?$/i.test(v)) return m;
+      f.kind = v.replace(/s$/i, "");
+    }
+    return lead;
+  }).replace(/\s{2,}/g, " ").trim();
+  return { query, filters: Object.keys(f).length ? f : null };
+}
+__name(parseInlineFilters, "parseInlineFilters");
+function matchesFilters(info, f) {
+  if (!f) return true;
+  if (f.folders.length && !f.folders.some((p) => info.path === p || info.path.startsWith(p + "/"))) return false;
+  if (f.kinds.length && !f.kinds.includes(info.kind || "note")) return false;
+  if (f.tags.length) {
+    const tags = info.tags || [];
+    if (!f.tags.every((t) => tags.some((x) => x === t || x.startsWith(t + "/")))) return false;
+  }
+  if (f.after != null || f.before != null) {
+    let t = info.mtime;
+    if (f.dateProperty) {
+      const v = info.frontmatter && info.frontmatter[f.dateProperty];
+      t = v == null ? NaN : Date.parse(String(v));
+    }
+    if (!Number.isFinite(t)) return false;
+    if (f.after != null && t < f.after) return false;
+    if (f.before != null && t > f.before) return false;
+  }
+  if (f.properties) {
+    const fm = info.frontmatter || {};
+    for (const [k, want] of Object.entries(f.properties)) {
+      const have = fm[k];
+      if (want === "*" || want === true) {
+        if (have == null || have === false) return false;
+        continue;
+      }
+      const vals = (Array.isArray(have) ? have : [have]).map((x) => fold(String(x == null ? "" : x)).replace(/^\[\[|\]\]$/g, ""));
+      const wants = (Array.isArray(want) ? want : [want]).map((x) => fold(String(x)));
+      if (!wants.some((w) => vals.includes(w))) return false;
+    }
+  }
+  return true;
+}
+__name(matchesFilters, "matchesFilters");
+function fuseRankings({ vec, kw, relevance = "off", kwWeight = 1, limit = 50, pathOf, linkGraph, linkBoost = 0 }) {
+  const stats = scoreStats(vec);
+  const pool = Math.max(limit, 50);
+  const vecTop = topK(vec, pool);
+  let vecKeep = vecTop;
+  if (relevance !== "off" && vecTop.length) {
+    const cfg = relevance === "strict" ? { z: 3.5, margin: 0.08 } : { z: 2.5, margin: 0.15 };
+    const best = vec[vecTop[0]];
+    vecKeep = vecTop.filter((i) => vec[i] >= best - cfg.margin && (stats.n < 30 || stats.z(vec[i]) >= cfg.z));
+    if (!vecKeep.length && stats.n >= 30 && stats.z(best) >= 2) vecKeep = [vecTop[0]];
+  }
+  let kwKeep = [];
+  if (kw && kwWeight > 0) {
+    const kwTop = topK(kw, pool, { positiveOnly: true });
+    if (kwTop.length) {
+      const bestKw = kw[kwTop[0]];
+      const floor = relevance === "strict" ? 0.7 : relevance === "balanced" ? 0.5 : 0;
+      kwKeep = kwTop.filter((i) => kw[i] >= bestKw * floor);
+    }
+  }
+  const fused = rrf([vecKeep, kwKeep], { weights: [1, kwWeight] });
+  if (linkBoost > 0 && pathOf && linkGraph && fused.size) {
+    const ranked = [...fused.entries()].sort((a, b) => b[1] - a[1]);
+    const seeds = [...new Set(ranked.slice(0, 3).map(([i]) => pathOf(i)))];
+    const near = linkNeighbors(seeds, linkGraph);
+    if (near.size) {
+      for (const [i, s] of fused) if (near.has(pathOf(i))) fused.set(i, s + linkBoost / 61);
+    }
+  }
+  const ids = [...fused.entries()].sort((a, b) => b[1] - a[1] || a[0] - b[0]).map(([i]) => i).slice(0, limit);
+  return { ids, fused, stats };
+}
+__name(fuseRankings, "fuseRankings");
+var MAGIC = 826884950;
+function encodeVectors(vecs, dims, quant, token) {
+  const rows = vecs.length;
+  const header = 24;
+  const isInt8 = quant === "int8";
+  const size = header + (isInt8 ? rows * 4 + rows * dims : rows * dims * 4);
+  const buf = new ArrayBuffer(Math.ceil(size / 4) * 4);
+  const dv = new DataView(buf);
+  dv.setUint32(0, MAGIC, true);
+  dv.setUint32(4, rows, true);
+  dv.setUint32(8, dims, true);
+  dv.setUint32(12, isInt8 ? 1 : 0, true);
+  dv.setUint32(16, token >>> 0, true);
+  if (isInt8) {
+    const scales = new Float32Array(buf, header, rows);
+    const data = new Int8Array(buf, header + rows * 4, rows * dims);
+    for (let r = 0; r < rows; r++) {
+      const v = vecs[r];
+      let max = 0;
+      for (let i = 0; i < dims; i++) {
+        const a = Math.abs(v[i] || 0);
+        if (a > max) max = a;
+      }
+      const scale = max / 127 || 1;
+      scales[r] = scale;
+      const o = r * dims;
+      for (let i = 0; i < dims; i++) data[o + i] = Math.max(-127, Math.min(127, Math.round((v[i] || 0) / scale)));
+    }
+  } else {
+    const data = new Float32Array(buf, header, rows * dims);
+    for (let r = 0; r < rows; r++) data.set(vecs[r].subarray ? vecs[r].subarray(0, dims) : vecs[r].slice(0, dims), r * dims);
+  }
+  return buf;
+}
+__name(encodeVectors, "encodeVectors");
+function decodeVectors(buf) {
+  if (!buf || buf.byteLength < 24) throw new Error("index.bin is empty or truncated");
+  const dv = new DataView(buf);
+  if (dv.getUint32(0, true) !== MAGIC) throw new Error("index.bin has an unknown format");
+  const rows = dv.getUint32(4, true);
+  const dims = dv.getUint32(8, true);
+  const isInt8 = dv.getUint32(12, true) === 1;
+  const token = dv.getUint32(16, true);
+  const header = 24;
+  const need = header + (isInt8 ? rows * 4 + rows * dims : rows * dims * 4);
+  if (buf.byteLength < need) throw new Error("index.bin is truncated");
+  const all = new Float32Array(rows * dims);
+  if (isInt8) {
+    const scales = new Float32Array(buf, header, rows);
+    const data = new Int8Array(buf, header + rows * 4, rows * dims);
+    for (let r = 0; r < rows; r++) {
+      const s = scales[r];
+      const o = r * dims;
+      let n = 0;
+      for (let i = 0; i < dims; i++) {
+        const x = data[o + i] * s;
+        all[o + i] = x;
+        n += x * x;
+      }
+      n = Math.sqrt(n) || 1;
+      if (Math.abs(n - 1) > 1e-6) for (let i = 0; i < dims; i++) all[o + i] /= n;
+    }
+  } else {
+    all.set(new Float32Array(buf, header, rows * dims));
+  }
+  const out = new Array(rows);
+  for (let r = 0; r < rows; r++) out[r] = all.subarray(r * dims, (r + 1) * dims);
+  return { rows: out, dims, quant: isInt8 ? "int8" : "f32", token };
+}
+__name(decodeVectors, "decodeVectors");
+
 // src/tool-defs.js
 var S = /* @__PURE__ */ __name((description) => description ? { type: "string", description } : { type: "string" }, "S");
 var I = /* @__PURE__ */ __name((description) => description ? { type: "integer", description } : { type: "integer" }, "I");
@@ -2490,9 +3058,14 @@ function withExample(def, example) {
 }
 __name(withExample, "withExample");
 var READ_TOOLS = [
-  withExample(tool("search_vault", "Semantic search of notes, canvases and PDFs; returns paths and snippets", {
-    query: S("Keywords or a question")
-  }, ["query"]), { query: "project deadlines" }),
+  withExample(tool("search_vault", "Search notes, canvases and PDFs by meaning and keywords; returns paths and snippets. Optional filters narrow it down", {
+    query: S("Keywords or a question"),
+    folder: S("Only in this folder"),
+    tag: S("Only notes with this tag"),
+    after: S("Modified after: 2024-05-01 or 7d/2w/3m"),
+    before: S(),
+    property: Obj('Only notes whose properties match, e.g. {"status": "active"}')
+  }, ["query"]), { query: "project deadlines", folder: "Work" }),
   withExample(tool("read_note", "Read a note, canvas (shows card ids), base (YAML) or PDF", {
     path: S('Vault path, e.g. "Projects/Plan.md"')
   }, ["path"]), { path: "Projects/Plan.md" }),
@@ -2976,16 +3549,18 @@ Correct usage: ${toolSignature(def).replace(/^- /, "")}` : "";
       return { result: `Error: ${e.message}${usage}`, action: { kind: "error", label: `${name} failed: ${e.message}` } };
     }
   }
-  async searchVault({ query }) {
+  async searchVault({ query, folder, tag, after, before, property }) {
     if (!query) throw new Error("query is required");
-    const hits = await this.plugin.search(String(query), Math.max(5, Number(this.plugin.settings.topK)));
+    const filters = { folder, tag, after, before, property };
+    const hits = await this.plugin.search(String(query), Math.max(5, Number(this.plugin.settings.topK)), { filters });
     const num = /* @__PURE__ */ __name((h) => this.citations ? this.citations.add({ path: h.path, heading: h.heading, kind: h.kind, text: h.text, score: h.score, via: "search" }) : null, "num");
     const text = hits.length ? hits.map((h) => {
       const n = num(h);
       return `${n ? `[${n}]` : "-"} ${h.path}${h.kind && h.kind !== "note" ? ` (${h.kind})` : ""}${h.heading ? " > " + h.heading : ""}
 ${h.text.length > 300 ? h.text.slice(0, 300) + "\u2026" : h.text}`;
-    }).join("\n\n") : "No matches (is the vault indexed?).";
-    return { result: text, action: { kind: "read", label: `Searched vault for \u201C${query}\u201D` } };
+    }).join("\n\n") : normalizeFilters(filters) ? "No matches with these filters. Try fewer filters or other words." : "No matches (is the vault indexed?).";
+    const where = [folder && `in ${folder}`, tag && `tagged ${String(tag).startsWith("#") ? tag : "#" + tag}`, after && `after ${after}`, before && `before ${before}`].filter(Boolean).join(", ");
+    return { result: text, action: { kind: "read", label: `Searched vault for \u201C${query}\u201D${where ? ` (${where})` : ""}` } };
   }
   async webSearch({ query, images }) {
     const q = String(query || "").trim();
@@ -4399,10 +4974,12 @@ var _ChatView = class _ChatView extends import_obsidian6.ItemView {
     const relevance = p.settings.relevance || "balanced";
     let hits = Object.assign([], { meta: null });
     if (p.stats().files && (this.useVault || p.settings.includeActiveNote)) {
-      const prev = this.history.filter((m) => m.role === "user").slice(-1).map((m) => m.content);
-      const q = prev.length && question.length < 80 ? `${prev[0]}
-${question}` : question;
-      hits = await p.search(q, Number(p.settings.topK), { relevance, perNote: Number(p.settings.maxPerNote) || 0 });
+      const prev = this.history.filter((m) => m.role === "user").slice(-1).map((m) => parseInlineFilters(m.content).query);
+      const { query: asked, filters } = parseInlineFilters(question);
+      const q = prev.length && asked.length < 80 ? `${prev[0]}
+${asked}` : asked;
+      hits = await p.search(q, Number(p.settings.topK), { relevance, perNote: Number(p.settings.maxPerNote) || 0, filters });
+      if (filters) parts.push(`(Vault excerpts are limited to: ${Object.entries(filters).map(([k, v]) => `${k} ${[].concat(v).join(", ")}`).join("; ")}.)`);
     }
     let activeRelevant = false;
     const win = p.settings.includeActiveNote ? this.getOpenWindow() : { file: null };
@@ -5423,7 +6000,9 @@ var _VaultChatSettingTab = class _VaultChatSettingTab extends import_obsidian7.P
       chat: /* @__PURE__ */ __name((m) => m.caps.includes("completion"), "chat"),
       embed: /* @__PURE__ */ __name((m) => m.caps.includes("embedding") && (p.settings.allowCloudEmbeddings || !m.cloud), "embed"),
       // Must be able to chat AND see. Multimodal *embedding* models also report "vision" but can't chat.
-      vision: /* @__PURE__ */ __name((m) => m.caps.includes("vision") && m.caps.includes("completion"), "vision")
+      vision: /* @__PURE__ */ __name((m) => m.caps.includes("vision") && m.caps.includes("completion"), "vision"),
+      // Dedicated rerankers (bge-reranker, jina-reranker …) or any chat model (asked to order the passages).
+      rerank: /* @__PURE__ */ __name((m) => /rerank/i.test(m.name) || m.caps.includes("completion"), "rerank")
     };
   }
   /**
@@ -5686,6 +6265,30 @@ var _VaultChatSettingTab = class _VaultChatSettingTab extends import_obsidian7.P
       await p.saveSettings();
     }));
     text("Excerpts per question", "The most excerpts to send to the model.", "topK", { number: true });
+    new import_obsidian7.Setting(containerEl).setName("Keyword search").setDesc("Also find exact words: names, tags, codes, identifiers and acronyms that semantic search can miss. Keyword and semantic matches are combined into one ranking.").addToggle((t) => t.setValue(p.settings.keywordSearch !== false).onChange(async (v) => {
+      p.settings.keywordSearch = v;
+      await p.saveSettings();
+      this.display();
+    }));
+    if (p.settings.keywordSearch !== false) {
+      new import_obsidian7.Setting(containerEl).setName("Keyword weight").setDesc("How much keyword matches count against semantic ones. 1 = equal.").addSlider((sl) => sl.setLimits(0.25, 2, 0.25).setValue(Number(p.settings.keywordWeight ?? 1)).setDynamicTooltip().onChange(async (v) => {
+        p.settings.keywordWeight = v;
+        await p.saveSettings();
+      }));
+    }
+    new import_obsidian7.Setting(containerEl).setName("Follow links").setDesc("Lift notes that link to, or are linked from, the best matches. 0 = off.").addSlider((sl) => sl.setLimits(0, 2, 0.25).setValue(Number(p.settings.linkBoost ?? 0.5)).setDynamicTooltip().onChange(async (v) => {
+      p.settings.linkBoost = v;
+      await p.saveSettings();
+    }));
+    this.modelDropdown(containerEl, {
+      name: "Reranking model",
+      key: "rerankModel",
+      optional: true,
+      desc: "Optional. Reorders the best candidates before they are sent, for more precise excerpts. A dedicated reranker (e.g. bge-reranker on llama.cpp server, vLLM or Infinity, using /rerank) is fast; any chat model also works (one extra call per question, slower). Tip: filter a search by typing folder:Name, tag:#tag, after:30d, before:2024-01-01 or kind:pdf in your message.",
+      empty: "No models available.",
+      filter: this.filters.rerank
+    });
+    if (p.settings.rerankModel) text("Candidates to rerank", "How many of the best matches the reranking model looks at.", "rerankCandidates", { number: true });
     text("Excerpts per note", "The most excerpts from a single note, so one long note can't crowd out the rest.", "maxPerNote", { number: true });
     text("Max context characters", "Upper bound on vault text sent per question.", "maxContextChars", { number: true });
     text("Recent turns kept in full", "The last question/answer pairs sent word for word with each message.", "historyTurns", { number: true });
@@ -5836,6 +6439,10 @@ var _VaultChatSettingTab = class _VaultChatSettingTab extends import_obsidian7.P
       });
       t.inputEl.rows = 3;
     });
+    new import_obsidian7.Setting(containerEl).setName("Compact index").setDesc("Save vectors as 8-bit numbers: the saved index is about 4\xD7 smaller and loads faster, with practically the same search results. Applies the next time the index is saved.").addToggle((t) => t.setValue(p.settings.indexQuantize !== "f32").onChange(async (v) => {
+      p.settings.indexQuantize = v ? "int8" : "f32";
+      await p.saveSettings();
+    }));
     new import_obsidian7.Setting(containerEl).setName("Keep index up to date automatically").setDesc("Index changes on startup and as you edit.").addToggle((t) => t.setValue(p.settings.autoIndex).onChange(async (v) => {
       p.settings.autoIndex = v;
       await p.saveSettings();
@@ -5870,6 +6477,7 @@ var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian8.Plugin {
     this.app.workspace.onLayoutReady(async () => {
       await this.loadIndex();
       this.registerVaultEvents();
+      if (this.getFlat().length) this.buildKeywordIndexInBackground();
       if (!this.isConfigured()) {
         this.setStatus("Vault chat: setup needed");
         new import_obsidian8.Notice("Vault chat needs setup: connect to Ollama and choose your models in the plugin settings.", 1e4);
@@ -6071,6 +6679,9 @@ var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian8.Plugin {
   get indexPath() {
     return (0, import_obsidian8.normalizePath)(`${this.manifest.dir}/index.json`);
   }
+  get indexBinPath() {
+    return (0, import_obsidian8.normalizePath)(`${this.manifest.dir}/index.bin`);
+  }
   async activateView() {
     const { workspace } = this.app;
     let leaf = workspace.getLeavesOfType(VIEW_TYPE)[0];
@@ -6171,7 +6782,16 @@ var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian8.Plugin {
       const adapter = this.app.vault.adapter;
       if (!await adapter.exists(this.indexPath)) return;
       const raw = JSON.parse(await adapter.read(this.indexPath));
-      if (raw.version !== INDEX_VERSION) return;
+      let rows = null;
+      if (raw.version === 2) {
+        if (!await adapter.exists(this.indexBinPath)) throw new Error("index.bin is missing");
+        const bin = decodeVectors(await adapter.readBinary(this.indexBinPath));
+        if (bin.token !== raw.token) throw new Error("index.json and index.bin are from different saves");
+        rows = bin.rows;
+      } else if (raw.version !== 1) {
+        return;
+      }
+      let r = 0;
       const files = {};
       for (const [path, f] of Object.entries(raw.files || {})) {
         files[path] = {
@@ -6179,35 +6799,56 @@ var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian8.Plugin {
           kind: f.kind || "note",
           noText: !!f.noText,
           quick: !!f.quick,
-          chunks: f.chunks.map((c) => ({ heading: c.heading, text: c.text, vec: b64ToF32(c.vec), b64: c.vec }))
+          // Version 1 kept each vector as base64 in the JSON; version 2 keeps them in order in index.bin.
+          chunks: f.chunks.map((c) => ({ heading: c.heading, text: c.text, vec: rows ? rows[r++] : b64ToF32(c.vec) }))
         };
       }
+      if (rows && r !== rows.length) throw new Error(`index.bin has ${rows.length} vectors for ${r} chunks`);
       this.index = { version: INDEX_VERSION, embedModel: raw.embedModel, files, imageDescs: raw.imageDescs || {} };
       this.flat = null;
-      const s = this.stats();
       this.setStatus(this.statusLine());
+      if (raw.version === 1) await this.saveIndex();
     } catch (e) {
       console.error("[vault-chat] failed to load index", e);
       new import_obsidian8.Notice("Vault chat: could not load the saved index, it will be rebuilt.");
     }
   }
+  /**
+   * Save the index: chunk text and file info in index.json, vectors in index.bin (int8 by default,
+   * a quarter of the size of float32 with practically the same search results). Both carry the
+   * same random token so a half-finished save is detected on load.
+   */
   async saveIndex() {
     if (this.saveTimer) {
       window.clearTimeout(this.saveTimer);
       this.saveTimer = null;
     }
     const files = {};
+    const vecs = [];
+    let dims = 0;
     for (const [path, f] of Object.entries(this.index.files)) {
+      const chunks = f.chunks.filter((c) => c.vec && c.vec.length);
+      for (const c of chunks) {
+        if (!dims) dims = c.vec.length;
+        vecs.push(c.vec);
+      }
       files[path] = {
         mtime: f.mtime,
         kind: f.kind || "note",
         noText: f.noText || void 0,
         quick: f.quick || void 0,
-        chunks: f.chunks.map((c) => ({ heading: c.heading, text: c.text, vec: c.b64 || (c.b64 = f32ToB64(c.vec)) }))
+        chunks: chunks.map((c) => ({ heading: c.heading, text: c.text }))
       };
     }
+    if (vecs.some((v) => v.length !== dims)) throw new Error("The index has vectors of different sizes; rebuild it from scratch.");
+    const token = Math.floor(Math.random() * 4294967295) >>> 0;
+    const quant = this.settings.indexQuantize === "f32" ? "f32" : "int8";
+    await this.app.vault.adapter.writeBinary(this.indexBinPath, encodeVectors(vecs, dims, quant, token));
     const data = JSON.stringify({
       version: INDEX_VERSION,
+      token,
+      dims,
+      quant,
       embedModel: this.index.embedModel,
       files,
       imageDescs: this.index.imageDescs || {}
@@ -6696,7 +7337,7 @@ Is Ollama running and is "${this.settings.embedModel}" pulled?`, 1e4);
         mtime: job.file.stat.mtime,
         kind: job.kind,
         noText: job.noText || void 0,
-        chunks: job.chunks.map((c, i) => Object.assign({ heading: c.heading, text: c.text, vec: job.vecs[i] }, job.b64s[i] ? { b64: job.b64s[i] } : {}))
+        chunks: job.chunks.map((c, i) => ({ heading: c.heading, text: c.text, vec: job.vecs[i] }))
       };
       done++;
       doneW += (job.w || 0) - (job.credited || 0);
@@ -6739,12 +7380,11 @@ Is Ollama running and is "${this.settings.embedModel}" pulled?`, 1e4);
         if (prev && prev.chunks) {
           for (const c of prev.chunks) if (c.vec) known.set(embedText(c), c);
         }
-        const job = { file, kind, chunks, vecs: new Array(chunks.length), b64s: new Array(chunks.length), left: 0, w: weight(file), credited: 0 };
+        const job = { file, kind, chunks, vecs: new Array(chunks.length), left: 0, w: weight(file), credited: 0 };
         texts.forEach((t, i) => {
           const k = known.get(t);
           if (k) {
             job.vecs[i] = k.vec;
-            job.b64s[i] = k.b64;
             reused++;
           } else {
             job.left++;
@@ -6780,7 +7420,7 @@ Is Ollama running and is "${this.settings.embedModel}" pulled?`, 1e4);
     const flush = /* @__PURE__ */ __name(async () => {
       if (!pending.length) return;
       const vecs = await this.embed(pending.map((p) => p.texts[0]));
-      pending.forEach((p, i) => store({ file: p.file, kind: "image", chunks: p.chunks, vecs: [vecs[i]], b64s: [], w: weight(p.file) }));
+      pending.forEach((p, i) => store({ file: p.file, kind: "image", chunks: p.chunks, vecs: [vecs[i]], w: weight(p.file) }));
       pending = [];
       pendingCount = 0;
       progress();
@@ -6892,61 +7532,203 @@ ${desc}`;
     }
   }
   /* ------------------------------ search ----------------------------- */
+  /**
+   * The searchable view of the index, rebuilt after the index changes: one entry per chunk, the
+   * vectors in the same order, and a keyword index built the first time it's needed.
+   */
   getFlat() {
     if (!this.flat) {
       const flat = [];
       for (const [path, f] of Object.entries(this.index.files)) {
         const hint = f.quick ? "\n(Only the name and properties are indexed so far. Use read_note for the contents.)" : "";
-        f.chunks.forEach((c, idx) => flat.push({ path, idx, kind: f.kind || "note", heading: c.heading, text: (c.text === NAME_ONLY ? "" : c.text) + hint, vec: c.vec }));
+        f.chunks.forEach((c, idx) => flat.push({ path, idx, kind: f.kind || "note", heading: c.heading, text: (c.text === NAME_ONLY ? "" : c.text) + hint, vec: c.vec, chunk: c }));
       }
       this.flat = flat;
+      this.flatVecs = flat.map((c) => c.vec);
     }
     return this.flat;
   }
   /**
-   * Find the chunks most similar to `query`.
-   * relevance 'strict' / 'balanced': keep only chunks that stand out from the rest of the vault for
-   * this query (z-score against all chunks) and are close to the best match; 'off': plain top-k.
-   * perNote: at most this many chunks from one file. The result has a `.meta` with the score
-   * statistics and each file's best score, used to judge whether the open window is related.
+   * The keyword index, in step with the current chunks, or null while a large build is still
+   * running in the background (search is semantic-only until then). The index is keyed by chunk
+   * objects, which survive index changes, so after an edit only new chunks are tokenized.
    */
-  async search(query, k, { relevance = "off", perNote = 0 } = {}) {
+  async keywordIndex() {
     const flat = this.getFlat();
-    const empty = Object.assign([], { meta: { n: 0, bestByPath: /* @__PURE__ */ new Map() } });
-    if (!flat.length) return empty;
-    const { query: qp } = embedPrefixes(this.settings.embedModel);
-    const [qv] = await this.embed([qp + query]);
-    const scored = flat.map((c) => ({ c, score: dot(qv, c.vec) }));
-    scored.sort((a, b) => b.score - a.score);
-    const n = scored.length;
-    const asc = scored.map((s) => s.score).reverse();
-    const median = asc[Math.floor(n / 2)];
-    const dev = asc.map((x) => Math.abs(x - median)).sort((a, b) => a - b);
-    const spread = 1.4826 * dev[Math.floor(n / 2)] || 0;
-    const best = scored[0].score;
-    const bestByPath = /* @__PURE__ */ new Map();
-    for (const s of scored) if (!bestByPath.has(s.c.path)) bestByPath.set(s.c.path, s.score);
-    const z = /* @__PURE__ */ __name((score) => spread > 1e-6 ? (score - median) / spread : 0, "z");
-    let list = scored;
-    if (relevance !== "off") {
-      const cfg = relevance === "strict" ? { z: 3.5, margin: 0.08 } : { z: 2.5, margin: 0.15 };
-      list = scored.filter((s) => s.score >= best - cfg.margin && (n < 30 || z(s.score) >= cfg.z));
-      if (!list.length && n >= 30 && z(best) >= 2) list = [scored[0]];
+    if (!this.kw) this.kw = new Bm25Index();
+    if (this.kwFor === flat) return this.kw;
+    const kw = this.kw;
+    const keys = flat.map((f) => f.chunk);
+    let missing = 0;
+    for (const k of keys) if (!kw.has(k)) missing++;
+    if (missing <= 2e3) {
+      await kw.sync(keys, (c) => this.keywordText(c, flat));
+      this.kwFor = flat;
+      return kw;
     }
+    this.buildKeywordIndexInBackground();
+    return null;
+  }
+  /** Text a chunk is keyword-indexed as: file name, heading, text. */
+  keywordText(chunk, flat) {
+    if (!this.kwPaths || this.kwPathsFor !== flat) {
+      this.kwPaths = new Map(flat.map((f) => [f.chunk, f.path]));
+      this.kwPathsFor = flat;
+    }
+    const path = this.kwPaths.get(chunk) || "";
+    const name = path.split("/").pop().replace(/\.[^.]+$/, "");
+    return `${name}
+${chunk.heading || ""}
+${chunk.text === NAME_ONLY ? "" : chunk.text}`;
+  }
+  /** Build the keyword index in slices, yielding to Obsidian between them; resumes where it stopped if the index changes meanwhile. */
+  buildKeywordIndexInBackground() {
+    if (this.kwBuild || this.settings.keywordSearch === false) return this.kwBuild;
+    this.kwBuild = (async () => {
+      const started = Date.now();
+      if (!this.kw) this.kw = new Bm25Index();
+      for (; ; ) {
+        const target = this.getFlat();
+        const ok = await this.kw.sync(target.map((f) => f.chunk), (c) => this.keywordText(c, target), {
+          yieldFn: /* @__PURE__ */ __name(() => new Promise((r) => window.setTimeout(r, 0)), "yieldFn"),
+          isStale: /* @__PURE__ */ __name(() => this.flat !== target, "isStale")
+        });
+        if (ok && this.flat === target) {
+          this.kwFor = target;
+          break;
+        }
+      }
+      console.log(`[vault-chat] keyword index ready: ${this.kw.n} chunks in ${((Date.now() - started) / 1e3).toFixed(1)} s`);
+    })().catch((e) => console.warn("[vault-chat] keyword index failed", e)).finally(() => {
+      this.kwBuild = null;
+    });
+    return this.kwBuild;
+  }
+  /** What filters look at for one file: kind, modified time, tags and properties from Obsidian's cache. */
+  fileInfo(path, kind) {
+    const file = this.app.vault.getAbstractFileByPath(path);
+    const cache = file instanceof import_obsidian8.TFile ? this.app.metadataCache.getFileCache(file) : null;
+    const fm = cache && cache.frontmatter || {};
+    const tags = /* @__PURE__ */ new Set();
+    for (const t of cache && cache.tags || []) tags.add(String(t.tag).replace(/^#/, "").toLowerCase());
+    const fmTags = fm.tags || fm.tag;
+    for (const t of Array.isArray(fmTags) ? fmTags : fmTags ? String(fmTags).split(/[,\s]+/) : []) if (t) tags.add(String(t).replace(/^#/, "").toLowerCase());
+    return { path, kind, mtime: file instanceof import_obsidian8.TFile ? file.stat.mtime : 0, tags: [...tags], frontmatter: fm };
+  }
+  /** 1 for chunks whose file passes the filters, 0 for the rest; null when there are no filters. */
+  filterMask(flat, filters) {
+    const f = normalizeFilters(filters);
+    if (!f) return null;
+    const mask = new Uint8Array(flat.length);
+    const byPath = /* @__PURE__ */ new Map();
+    flat.forEach((c, i) => {
+      let ok = byPath.get(c.path);
+      if (ok === void 0) {
+        ok = matchesFilters(this.fileInfo(c.path, c.kind), f);
+        byPath.set(c.path, ok);
+      }
+      mask[i] = ok ? 1 : 0;
+    });
+    return mask;
+  }
+  /**
+   * Find the chunks that best answer `query`: semantic (embedding) matches and keyword (BM25)
+   * matches, combined by rank, with notes linked to the best matches lifted a little, and
+   * optionally reordered by a reranking model.
+   * relevance 'strict' / 'balanced': keep only matches that stand out for this query (semantic:
+   * z-score against all chunks and closeness to the best match; keyword: close to the best keyword
+   * match); 'off': plain top-k. perNote: at most this many chunks from one file. filters: see
+   * normalizeFilters (folder, tag, after, before, property, kind).
+   * The result has a `.meta` with the semantic score statistics and each file's best score, used
+   * to judge whether the open window is related.
+   */
+  async search(query, k, { relevance = "off", perNote = 0, filters = null } = {}) {
+    const flat = this.getFlat();
+    const empty = Object.assign([], { meta: { n: 0, bestByPath: /* @__PURE__ */ new Map(), z: /* @__PURE__ */ __name(() => 0, "z"), best: 0 } });
+    if (!flat.length) return empty;
+    const s = this.settings;
+    const mask = this.filterMask(flat, filters);
+    if (mask && !mask.some((x) => x)) return empty;
+    const { query: qp } = embedPrefixes(s.embedModel);
+    const [qv] = await this.embed([qp + query]);
+    const vec = scoreVectors(qv, this.flatVecs, mask);
+    const kwWeight = s.keywordSearch === false ? 0 : Math.max(0, Math.min(2, Number(s.keywordWeight ?? 1)));
+    const kwIndex = kwWeight > 0 ? await this.keywordIndex() : null;
+    const kw = kwIndex ? kwIndex.score(query, mask) : null;
+    const rerankOn = !!s.rerankModel;
+    const pool = Math.max(k * (perNote > 0 ? 4 : 2), rerankOn ? Number(s.rerankCandidates) || 30 : 0, 20);
+    const { ids, stats } = fuseRankings({
+      vec,
+      kw,
+      relevance,
+      kwWeight,
+      limit: pool,
+      pathOf: /* @__PURE__ */ __name((i) => flat[i].path, "pathOf"),
+      linkGraph: this.app.metadataCache.resolvedLinks,
+      linkBoost: Math.max(0, Number(s.linkBoost ?? 0.5))
+    });
+    let list = ids;
     if (perNote > 0) {
       const count = /* @__PURE__ */ new Map();
-      list = list.filter((s) => {
-        const c = (count.get(s.c.path) || 0) + 1;
-        count.set(s.c.path, c);
+      list = list.filter((i) => {
+        const c = (count.get(flat[i].path) || 0) + 1;
+        count.set(flat[i].path, c);
         return c <= perNote;
       });
     }
+    if (rerankOn && list.length > 1) list = await this.rerank(query, list.map((i) => flat[i]), list);
+    const bestByPath = /* @__PURE__ */ new Map();
+    flat.forEach((c, i) => {
+      const v = vec[i];
+      if (Number.isFinite(v) && !(bestByPath.get(c.path) >= v)) bestByPath.set(c.path, v);
+    });
     const hits = (
       /** @type {any} */
-      list.slice(0, k).map((s) => Object.assign({ score: s.score }, s.c))
+      list.slice(0, k).map((i) => Object.assign({ score: vec[i], keywordScore: kw ? kw[i] : 0 }, flat[i]))
     );
-    hits.meta = { n, median, spread, best, bestByPath, z };
+    hits.meta = { n: stats.n, median: stats.median, spread: stats.spread, best: stats.best, bestByPath, z: stats.z };
     return hits;
+  }
+  /**
+   * Reorder candidates with the reranking model. OpenAI-compatible servers with a /rerank endpoint
+   * use it; other models (e.g. on Ollama, which has no rerank API) are asked once to order the
+   * passages. On any failure the order is kept as it was.
+   */
+  async rerank(query, chunks, ids) {
+    const ref = this.settings.rerankModel;
+    try {
+      const { prov, model } = this.resolveRef(ref, "reranking");
+      const docs = chunks.map((c) => `${c.path}${c.heading ? " > " + c.heading : ""}
+${c.text}`.slice(0, 1500));
+      let order = null;
+      if (prov instanceof OpenAIProvider) {
+        try {
+          const scores = await prov.rerank(model, query, docs);
+          order = scores.map((sc, i) => [sc, i]).sort((a, b) => b[0] - a[0]).map((x) => x[1]);
+        } catch (e) {
+          if (!/no rerank endpoint/.test(e.message)) throw e;
+        }
+      }
+      if (!order) {
+        const list = docs.map((d, i) => `[${i}] ${d.slice(0, 600).replace(/\s+/g, " ")}`).join("\n\n");
+        const think = await this.supportsThinking(ref) ? false : void 0;
+        const res = await prov.chat(model, [
+          { role: "system", content: "You rank passages by how well they answer a search query. Reply with only a JSON array of passage numbers, most relevant first, leaving out irrelevant ones." },
+          { role: "user", content: `Query: ${query}
+
+Passages:
+${list}` }
+        ], { temperature: 0, stream: false, think });
+        const m = /\[[\d,\s]*\]/.exec(String(res.content || "").replace(/<think>[\s\S]*?<\/think>/g, ""));
+        const picked = m ? JSON.parse(m[0]).filter((i) => Number.isInteger(i) && i >= 0 && i < docs.length) : [];
+        if (!picked.length) return ids;
+        order = [.../* @__PURE__ */ new Set([...picked, ...docs.map((_, i) => i)])];
+      }
+      return order.map((i) => ids[i]);
+    } catch (e) {
+      console.warn("[vault-chat] reranking failed, keeping the original order:", e.message);
+      return ids;
+    }
   }
 };
 __name(_VaultChatPlugin, "VaultChatPlugin");

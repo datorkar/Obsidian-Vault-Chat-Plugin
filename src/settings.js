@@ -84,6 +84,8 @@ export class VaultChatSettingTab extends PluginSettingTab {
       embed: (m) => m.caps.includes('embedding') && (p.settings.allowCloudEmbeddings || !m.cloud),
       // Must be able to chat AND see. Multimodal *embedding* models also report "vision" but can't chat.
       vision: (m) => m.caps.includes('vision') && m.caps.includes('completion'),
+      // Dedicated rerankers (bge-reranker, jina-reranker …) or any chat model (asked to order the passages).
+      rerank: (m) => /rerank/i.test(m.name) || m.caps.includes('completion'),
     };
   }
 
@@ -341,6 +343,27 @@ export class VaultChatSettingTab extends PluginSettingTab {
       .addDropdown((d) => d.addOption('strict', 'Strict').addOption('balanced', 'Balanced').addOption('off', 'Off (always the top matches)')
         .setValue(p.settings.relevance || 'balanced').onChange(async (v) => { p.settings.relevance = v; await p.saveSettings(); }));
     text('Excerpts per question', 'The most excerpts to send to the model.', 'topK', { number: true });
+    new Setting(containerEl).setName('Keyword search')
+      .setDesc('Also find exact words: names, tags, codes, identifiers and acronyms that semantic search can miss. Keyword and semantic matches are combined into one ranking.')
+      .addToggle((t) => t.setValue(p.settings.keywordSearch !== false).onChange(async (v) => { p.settings.keywordSearch = v; await p.saveSettings(); this.display(); }));
+    if (p.settings.keywordSearch !== false) {
+      new Setting(containerEl).setName('Keyword weight').setDesc('How much keyword matches count against semantic ones. 1 = equal.')
+        .addSlider((sl) => sl.setLimits(0.25, 2, 0.25).setValue(Number(p.settings.keywordWeight ?? 1)).setDynamicTooltip()
+          .onChange(async (v) => { p.settings.keywordWeight = v; await p.saveSettings(); }));
+    }
+    new Setting(containerEl).setName('Follow links')
+      .setDesc('Lift notes that link to, or are linked from, the best matches. 0 = off.')
+      .addSlider((sl) => sl.setLimits(0, 2, 0.25).setValue(Number(p.settings.linkBoost ?? 0.5)).setDynamicTooltip()
+        .onChange(async (v) => { p.settings.linkBoost = v; await p.saveSettings(); }));
+    this.modelDropdown(containerEl, {
+      name: 'Reranking model',
+      key: 'rerankModel',
+      optional: true,
+      desc: 'Optional. Reorders the best candidates before they are sent, for more precise excerpts. A dedicated reranker (e.g. bge-reranker on llama.cpp server, vLLM or Infinity, using /rerank) is fast; any chat model also works (one extra call per question, slower). Tip: filter a search by typing folder:Name, tag:#tag, after:30d, before:2024-01-01 or kind:pdf in your message.',
+      empty: 'No models available.',
+      filter: this.filters.rerank,
+    });
+    if (p.settings.rerankModel) text('Candidates to rerank', 'How many of the best matches the reranking model looks at.', 'rerankCandidates', { number: true });
     text('Excerpts per note', 'The most excerpts from a single note, so one long note can\'t crowd out the rest.', 'maxPerNote', { number: true });
     text('Max context characters', 'Upper bound on vault text sent per question.', 'maxContextChars', { number: true });
     text('Recent turns kept in full', 'The last question/answer pairs sent word for word with each message.', 'historyTurns', { number: true });
@@ -455,6 +478,9 @@ export class VaultChatSettingTab extends PluginSettingTab {
           .onChange(async (v) => { p.settings.excludedFolders = v; await p.saveSettings(); });
         t.inputEl.rows = 3;
       });
+    new Setting(containerEl).setName('Compact index')
+      .setDesc('Save vectors as 8-bit numbers: the saved index is about 4× smaller and loads faster, with practically the same search results. Applies the next time the index is saved.')
+      .addToggle((t) => t.setValue(p.settings.indexQuantize !== 'f32').onChange(async (v) => { p.settings.indexQuantize = v ? 'int8' : 'f32'; await p.saveSettings(); }));
     new Setting(containerEl).setName('Keep index up to date automatically').setDesc('Index changes on startup and as you edit.')
       .addToggle((t) => t.setValue(p.settings.autoIndex).onChange(async (v) => { p.settings.autoIndex = v; await p.saveSettings(); }));
     const s = p.stats();

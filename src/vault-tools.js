@@ -3,6 +3,7 @@ import { canvasCardLabel, canvasColor, canvasId, canvasMembership, canvasParentG
 import { imageQuestionPrompt, validateBase } from './helpers.js';
 import { bytesToB64, extractPdfText, fileKind, isPdfBytes, pdfHasText, pdfPagesToMarkdown, stripFrontmatter } from './indexing.js';
 import { ConfirmEditModal } from './modals.js';
+import { normalizeFilters } from './search.js';
 import { isLocalUrl, normalizeUrl, parseRef } from './providers.js';
 import { ToolArgError, countOccurrences, insertUnderHeading, lineDiff, normalizeToolArgs, toolSignature } from './tool-args.js';
 import { READ_TOOLS, TOOL_GROUPS, WEB_TOOLS, WRITE_TOOLS, toolDef } from './tool-defs.js';
@@ -155,15 +156,17 @@ export class VaultTools {
     }
   }
 
-  async searchVault({ query }) {
+  async searchVault({ query, folder, tag, after, before, property }) {
     if (!query) throw new Error('query is required');
-    const hits = await this.plugin.search(String(query), Math.max(5, Number(this.plugin.settings.topK)));
+    const filters = { folder, tag, after, before, property };
+    const hits = await this.plugin.search(String(query), Math.max(5, Number(this.plugin.settings.topK)), { filters });
     // Numbered in the same series as the context excerpts, so a citation means one thing.
     const num = (h) => (this.citations ? this.citations.add({ path: h.path, heading: h.heading, kind: h.kind, text: h.text, score: h.score, via: 'search' }) : null);
     const text = hits.length
       ? hits.map((h) => { const n = num(h); return `${n ? `[${n}]` : '-'} ${h.path}${h.kind && h.kind !== 'note' ? ` (${h.kind})` : ''}${h.heading ? ' > ' + h.heading : ''}\n${h.text.length > 300 ? h.text.slice(0, 300) + '…' : h.text}`; }).join('\n\n')
-      : 'No matches (is the vault indexed?).';
-    return { result: text, action: { kind: 'read', label: `Searched vault for “${query}”` } };
+      : (normalizeFilters(filters) ? 'No matches with these filters. Try fewer filters or other words.' : 'No matches (is the vault indexed?).');
+    const where = [folder && `in ${folder}`, tag && `tagged ${String(tag).startsWith('#') ? tag : '#' + tag}`, after && `after ${after}`, before && `before ${before}`].filter(Boolean).join(', ');
+    return { result: text, action: { kind: 'read', label: `Searched vault for “${query}”${where ? ` (${where})` : ''}` } };
   }
 
   async webSearch({ query, images }) {

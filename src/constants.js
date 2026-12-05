@@ -1,6 +1,7 @@
 export const VIEW_TYPE = 'vault-chat-ollama-view';
 
-export const INDEX_VERSION = 1;
+/** 1: vectors as base64 inside index.json. 2: vectors in index.bin (see encodeVectors). */
+export const INDEX_VERSION = 2;
 
 export const EMBED_BATCH = 32;
 
@@ -33,6 +34,12 @@ export const DEFAULT_SETTINGS = {
   embedParallel: 2, // embedding requests in flight at once while indexing
   quickFirst: true, // big first runs: index names and properties first, contents after
   topK: 8,
+  keywordSearch: true, // hybrid search: keyword (BM25) matches join the semantic ones
+  keywordWeight: 1, // weight of keyword matches in the combined ranking (0–2)
+  linkBoost: 0.5, // lift notes linked to/from the best matches (0 = off)
+  rerankModel: '', // optional reranking model, applied to the best candidates
+  rerankCandidates: 30,
+  indexQuantize: 'int8', // how vectors are saved: 'int8' (4× smaller) or 'f32' (exact)
   maxContextChars: 12000,
   relevance: 'balanced', // 'strict' | 'balanced' | 'off': only send excerpts that stand out for this question
   maxPerNote: 3,

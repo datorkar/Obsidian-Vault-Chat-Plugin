@@ -33,6 +33,8 @@ export function tokenize(text) {
   const raw = String(text || '');
   for (const m of raw.matchAll(TOKEN_RE)) {
     const word = m[0];
+    // Fast path: plain lowercase ASCII words (most of any text).
+    if (/^[a-z0-9]+$/.test(word)) { out.push(stem(word)); continue; }
     const f = fold(word).replace(/[’']/g, '');
     if (CJK_RE.test(f)) {
       const chars = [...f].filter((ch) => CJK_RE.test(ch));
@@ -44,65 +46,146 @@ export function tokenize(text) {
     if (!whole) continue;
     out.push(stem(whole));
     // Parts of compound identifiers: snake_case, kebab-case, dotted, camelCase.
+    if (!/[_.\-’']|[a-z0-9][A-Z]|[A-Z]{2}[a-z]/.test(word)) continue;
     const parts = word.split(/[_.\-’']+|(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/).map(fold).filter((p) => p && p !== whole);
     if (parts.length > 1) for (const p of parts) out.push(stem(p));
   }
   return out;
 }
 
+/** Term counts of a text, as used by Bm25Index: [Map term → count, length]. */
+export function termCounts(text) {
+  const toks = tokenize(text);
+  const counts = new Map();
+  for (const t of toks) counts.set(t, (counts.get(t) || 0) + 1);
+  return [counts, toks.length];
+}
+
 /**
- * BM25 keyword index over documents (strings). Built once per index state; scoring is
- * proportional to the number of documents that contain a query term.
+ * BM25 keyword index, updated in place: documents are added and removed by key (any value, e.g.
+ * a chunk object), so a change to one note doesn't mean re-tokenizing the vault. Scores come
+ * back in the order set with setOrder (or insertion order for `new Bm25Index(texts)`).
+ *
+ * Memory: terms are interned to ids; each term's postings are one flat array of
+ * [slot, count, slot, count, …]; each document keeps only an Int32Array of its term ids (to keep
+ * document frequencies exact on removal). Removed documents leave dead slots that are skipped
+ * and cleaned out once they make up a quarter of the slots.
  */
 export class Bm25Index {
-  constructor(docs, { k1 = 1.2, b = 0.75 } = {}) {
+  /** @param {string[]} [docs] texts, keyed 0..n-1 */
+  constructor(docs = [], { k1 = 1.2, b = 0.75 } = {}) {
     this.k1 = k1; this.b = b;
-    this.n = docs.length;
-    /** @type {Map<string, { docs: Int32Array | number[], tfs: Uint16Array | number[] }>} */
-    this.postings = new Map();
-    this.lengths = new Float32Array(this.n);
-    let total = 0;
-    const tmp = new Map();
-    for (let d = 0; d < docs.length; d++) {
-      const toks = tokenize(docs[d]);
-      this.lengths[d] = toks.length;
-      total += toks.length;
-      const counts = new Map();
-      for (const t of toks) counts.set(t, (counts.get(t) || 0) + 1);
-      for (const [t, c] of counts) {
-        let p = tmp.get(t);
-        if (!p) tmp.set(t, (p = { docs: [], tfs: [] }));
-        p.docs.push(d); p.tfs.push(Math.min(c, 65535));
-      }
+    /** @type {Map<string, number>} */ this.termIds = new Map();
+    /** @type {number[][]} */ this.postings = [];
+    /** @type {number[]} */ this.df = [];
+    /** @type {any[]} */ this.slotKey = [];
+    /** @type {number[]} */ this.slotLen = []; // -1 = removed
+    /** @type {(Int32Array | null)[]} */ this.slotTerms = [];
+    /** @type {Map<any, number>} */ this.slotOf = new Map();
+    this.totalLen = 0;
+    this.dead = 0;
+    docs.forEach((t, i) => this.add(i, t));
+    this.setOrder(docs.map((_, i) => i));
+  }
+
+  get n() { return this.slotOf.size; }
+  get avgLen() { return this.n ? this.totalLen / this.n : 0; }
+  has(key) { return this.slotOf.has(key); }
+
+  /** Add (or replace) a document: its text, or [counts, length] from termCounts. */
+  add(key, text) {
+    if (this.slotOf.has(key)) this.remove(key);
+    const [counts, len] = typeof text === 'string' ? termCounts(text) : text;
+    const slot = this.slotKey.length;
+    const ids = new Int32Array(counts.size);
+    let j = 0;
+    for (const [t, c] of counts) {
+      let id = this.termIds.get(t);
+      if (id === undefined) { id = this.postings.length; this.termIds.set(t, id); this.postings.push([]); this.df.push(0); }
+      this.postings[id].push(slot, Math.min(c, 65535));
+      this.df[id]++;
+      ids[j++] = id;
     }
-    for (const [t, p] of tmp) this.postings.set(t, { docs: Int32Array.from(p.docs), tfs: Uint16Array.from(p.tfs) });
-    this.avgLen = this.n ? total / this.n : 0;
+    this.slotKey.push(key); this.slotLen.push(len); this.slotTerms.push(ids);
+    this.slotOf.set(key, slot);
+    this.totalLen += len;
+    this.posOfSlot = null;
+  }
+
+  remove(key) {
+    const slot = this.slotOf.get(key);
+    if (slot === undefined) return;
+    for (const id of this.slotTerms[slot]) this.df[id]--;
+    this.totalLen -= this.slotLen[slot];
+    this.slotLen[slot] = -1; this.slotKey[slot] = undefined; this.slotTerms[slot] = null;
+    this.slotOf.delete(key);
+    this.dead++;
+    if (this.dead > 1000 && this.dead > this.slotKey.length / 4) this.compact();
+  }
+
+  /** Drop dead slots: renumber the live ones and filter every posting list. */
+  compact() {
+    const remap = new Int32Array(this.slotKey.length).fill(-1);
+    const keys = []; const lens = []; const terms = [];
+    for (let s = 0; s < this.slotKey.length; s++) {
+      if (this.slotLen[s] < 0) continue;
+      remap[s] = keys.length;
+      keys.push(this.slotKey[s]); lens.push(this.slotLen[s]); terms.push(this.slotTerms[s]);
+    }
+    for (let id = 0; id < this.postings.length; id++) {
+      const p = this.postings[id];
+      const q = [];
+      for (let i = 0; i < p.length; i += 2) { const ns = remap[p[i]]; if (ns >= 0) q.push(ns, p[i + 1]); }
+      this.postings[id] = q;
+    }
+    this.slotKey = keys; this.slotLen = lens; this.slotTerms = terms;
+    this.slotOf = new Map(keys.map((k, i) => [k, i]));
+    this.dead = 0;
+    this.posOfSlot = null;
+  }
+
+  /** The keys in the order scores are returned (e.g. the flat chunk list). */
+  setOrder(keys) {
+    this.order = keys;
+    this.posOfSlot = null;
+  }
+
+  positions() {
+    if (!this.posOfSlot || this.posOfSlot.length !== this.slotKey.length) {
+      const pos = new Int32Array(this.slotKey.length).fill(-1);
+      this.order.forEach((k, i) => { const s = this.slotOf.get(k); if (s !== undefined) pos[s] = i; });
+      this.posOfSlot = pos;
+    }
+    return this.posOfSlot;
   }
 
   idf(term) {
-    const p = this.postings.get(term);
-    const df = p ? p.docs.length : 0;
+    const id = this.termIds.get(term);
+    const df = id === undefined ? 0 : this.df[id];
     return Math.log(1 + (this.n - df + 0.5) / (df + 0.5));
   }
 
   /**
-   * Scores for every document (0 where no query term occurs). `mask` (optional) limits scoring
-   * to documents where mask[d] is 1.
+   * Scores in setOrder order (0 where no query term occurs). `mask` (optional) limits scoring
+   * to positions where mask[i] is 1.
    */
   score(query, mask) {
-    const scores = new Float32Array(this.n);
-    const terms = [...new Set(tokenize(query))];
-    const { k1, b, avgLen } = this;
-    for (const t of terms) {
-      const p = this.postings.get(t);
-      if (!p) continue;
+    const scores = new Float32Array(this.order.length);
+    const { k1, b } = this;
+    const avg = this.avgLen || 1;
+    const pos = this.positions();
+    for (const t of new Set(tokenize(query))) {
+      const id = this.termIds.get(t);
+      if (id === undefined || !this.df[id]) continue;
       const idf = this.idf(t);
-      for (let i = 0; i < p.docs.length; i++) {
-        const d = p.docs[i];
-        if (mask && !mask[d]) continue;
-        const tf = p.tfs[i];
-        const norm = tf + k1 * (1 - b + (b * this.lengths[d]) / (avgLen || 1));
-        scores[d] += idf * ((tf * (k1 + 1)) / norm);
+      const p = this.postings[id];
+      for (let j = 0; j < p.length; j += 2) {
+        const slot = p[j];
+        const len = this.slotLen[slot];
+        const i = pos[slot];
+        if (len < 0 || i < 0 || (mask && !mask[i])) continue;
+        const tf = p[j + 1];
+        scores[i] += idf * ((tf * (k1 + 1)) / (tf + k1 * (1 - b + (b * len) / avg)));
       }
     }
     return scores;
@@ -111,8 +194,32 @@ export class Bm25Index {
   /** How specific a query is for this index: the sum of its terms' idf (0 when no term is known). */
   queryWeight(query) {
     let w = 0;
-    for (const t of new Set(tokenize(query))) if (this.postings.has(t)) w += this.idf(t);
+    for (const t of new Set(tokenize(query))) { const id = this.termIds.get(t); if (id !== undefined && this.df[id]) w += this.idf(t); }
     return w;
+  }
+
+  /**
+   * Bring the index in line with `keys` (adding missing ones with textOf(key), dropping the rest)
+   * and set the score order. Yields to the UI every `slice` added documents when `yieldFn` is
+   * given, so a first build of a large vault doesn't freeze anything. Returns false if `isStale()`
+   * became true meanwhile (a newer sync will follow).
+   */
+  /**
+   * @param {any[]} keys
+   * @param {(key: any) => string} textOf
+   * @param {{ yieldFn?: (() => Promise<any>) | null, slice?: number, isStale?: () => boolean }} [opts]
+   */
+  async sync(keys, textOf, { yieldFn = null, slice = 1000, isStale = () => false } = {}) {
+    const want = new Set(keys);
+    for (const k of [...this.slotOf.keys()]) if (!want.has(k)) this.remove(k);
+    let added = 0;
+    for (const k of keys) {
+      if (this.slotOf.has(k)) continue;
+      this.add(k, textOf(k));
+      if (yieldFn && ++added % slice === 0) { await yieldFn(); if (isStale()) return false; }
+    }
+    this.setOrder(keys);
+    return true;
   }
 }
 
@@ -243,6 +350,28 @@ export function normalizeFilters(f, now = Date.now()) {
   };
   const any = out.folders.length || out.tags.length || out.kinds.length || out.after != null || out.before != null || out.properties;
   return any ? out : null;
+}
+
+const INLINE_FILTER_RE = /(^|\s)(folder|in|tag|after|before|since|until|kind|type):("[^"]+"|'[^']+'|\S+)/gi;
+
+/**
+ * Filters typed into a chat message: folder:Projects, folder:"Work notes", tag:#client,
+ * after:2024-01-01 / after:30d (also since:), before: (also until:), kind:pdf. Returns the message
+ * without them and the filters (null when there are none). Several tags must all match.
+ */
+export function parseInlineFilters(text) {
+  const f = {};
+  const query = String(text || '').replace(INLINE_FILTER_RE, (m, lead, key, raw) => {
+    const v = raw.replace(/^["']|["']$/g, '');
+    const k = key.toLowerCase();
+    if (k === 'folder' || k === 'in') f.folder = v;
+    else if (k === 'tag') (f.tag = f.tag || []).push(v);
+    else if (k === 'after' || k === 'since') { if (parseDateFilter(v) == null) return m; f.after = v; }
+    else if (k === 'before' || k === 'until') { if (parseDateFilter(v) == null) return m; f.before = v; }
+    else if (k === 'kind' || k === 'type') { if (!/^(note|canvas|pdf|image|base)s?$/i.test(v)) return m; f.kind = v.replace(/s$/i, ''); }
+    return lead;
+  }).replace(/\s{2,}/g, ' ').trim();
+  return { query, filters: Object.keys(f).length ? f : null };
 }
 
 /**

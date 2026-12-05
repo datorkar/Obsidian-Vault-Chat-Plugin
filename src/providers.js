@@ -344,6 +344,30 @@ export class OpenAIProvider {
     return data.map((d) => d.embedding);
   }
 
+  /**
+   * Rerank documents for a query with a reranking model (llama.cpp server, vLLM, Infinity,
+   * LocalAI, TEI-compatible …): POST {base}/rerank. Returns relevance scores in document order.
+   */
+  async rerank(model, query, documents) {
+    const body = JSON.stringify({ model, query, documents, top_n: documents.length, return_documents: false });
+    const urls = [this.base + '/rerank'];
+    if (/\/v1$/.test(this.base)) urls.push(this.base.replace(/\/v1$/, '') + '/rerank');
+    let last = null;
+    for (const url of urls) {
+      const r = await requestUrl({ url, method: 'POST', contentType: 'application/json', headers: this.headers(), body, throw: false });
+      if (r.status === 404) { last = r; continue; }
+      if (r.status < 200 || r.status >= 300) {
+        let j = null; try { j = r.json; } catch (_) { /* ignore */ }
+        throw new Error(apiErrorMessage(this.name, r.status, errorText(j, r.text)));
+      }
+      const results = (r.json && (r.json.results || r.json.data)) || [];
+      const scores = new Array(documents.length).fill(-Infinity);
+      for (const x of results) if (x && Number.isInteger(x.index) && x.index < documents.length) scores[x.index] = Number(x.relevance_score ?? x.score ?? 0);
+      return scores;
+    }
+    throw new Error(`${this.name} has no rerank endpoint (HTTP ${last ? last.status : '?'} for /rerank).`);
+  }
+
   toWire(messages) {
     return messages.map((m) => {
       if (m.role === 'tool') return { role: 'tool', tool_call_id: m.tool_call_id, content: String(m.content || '') };

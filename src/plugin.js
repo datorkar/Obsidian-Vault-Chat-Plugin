@@ -3,7 +3,8 @@ import { canvasToText } from './canvas.js';
 import { ChatView } from './chat-view.js';
 import { DEFAULT_SETTINGS, DEFAULT_SYSTEM_PROMPT, EMBED_BATCH, INDEX_VERSION, OLD_DEFAULT_PROMPTS, VIEW_TYPE } from './constants.js';
 import { IMAGE_INDEX_PROMPT, isImageExt } from './helpers.js';
-import { NAME_ONLY, b64ToF32, bytesToB64, chunkMarkdown, dot, embedPrefixes, embedTextFor, extractPdfText, f32ToB64, fileKind, normalizeVec, pdfHasText, pdfPagesToMarkdown, propertiesChunk } from './indexing.js';
+import { NAME_ONLY, b64ToF32, bytesToB64, chunkMarkdown, embedPrefixes, embedTextFor, extractPdfText, fileKind, normalizeVec, pdfHasText, pdfPagesToMarkdown, propertiesChunk } from './indexing.js';
+import { Bm25Index, decodeVectors, encodeVectors, fuseRankings, matchesFilters, normalizeFilters, scoreVectors } from './search.js';
 import { OllamaSetupModal } from './installer.js';
 import { ToolListModal, ToolLogModal } from './modals.js';
 import { OllamaProvider, OpenAIProvider, guessCaps, makeRef, parseRef } from './providers.js';
@@ -39,6 +40,7 @@ export class VaultChatPlugin extends Plugin {
     this.app.workspace.onLayoutReady(async () => {
       await this.loadIndex();
       this.registerVaultEvents();
+      if (this.getFlat().length) this.buildKeywordIndexInBackground();
       if (!this.isConfigured()) {
         this.setStatus('Vault chat: setup needed');
         new Notice('Vault chat needs setup: connect to Ollama and choose your models in the plugin settings.', 10000);
@@ -238,6 +240,10 @@ export class VaultChatPlugin extends Plugin {
     return normalizePath(`${this.manifest.dir}/index.json`);
   }
 
+  get indexBinPath() {
+    return normalizePath(`${this.manifest.dir}/index.bin`);
+  }
+
   async activateView() {
     const { workspace } = this.app;
     let leaf = workspace.getLeavesOfType(VIEW_TYPE)[0];
@@ -346,7 +352,17 @@ export class VaultChatPlugin extends Plugin {
       const adapter = this.app.vault.adapter;
       if (!(await adapter.exists(this.indexPath))) return;
       const raw = JSON.parse(await adapter.read(this.indexPath));
-      if (raw.version !== INDEX_VERSION) return;
+      let rows = null;
+      if (raw.version === 2) {
+        if (!(await adapter.exists(this.indexBinPath))) throw new Error('index.bin is missing');
+        const bin = decodeVectors(await adapter.readBinary(this.indexBinPath));
+        // Saved together: a different token means one of the two files is from another save.
+        if (bin.token !== raw.token) throw new Error('index.json and index.bin are from different saves');
+        rows = bin.rows;
+      } else if (raw.version !== 1) {
+        return;
+      }
+      let r = 0;
       const files = {};
       for (const [path, f] of Object.entries(raw.files || {})) {
         files[path] = {
@@ -354,33 +370,48 @@ export class VaultChatPlugin extends Plugin {
           kind: f.kind || 'note',
           noText: !!f.noText,
           quick: !!f.quick,
-          chunks: f.chunks.map((c) => ({ heading: c.heading, text: c.text, vec: b64ToF32(c.vec), b64: c.vec })),
+          // Version 1 kept each vector as base64 in the JSON; version 2 keeps them in order in index.bin.
+          chunks: f.chunks.map((c) => ({ heading: c.heading, text: c.text, vec: rows ? rows[r++] : b64ToF32(c.vec) })),
         };
       }
+      if (rows && r !== rows.length) throw new Error(`index.bin has ${rows.length} vectors for ${r} chunks`);
       this.index = { version: INDEX_VERSION, embedModel: raw.embedModel, files, imageDescs: raw.imageDescs || {} };
       this.flat = null;
-      const s = this.stats();
       this.setStatus(this.statusLine());
+      if (raw.version === 1) await this.saveIndex(); // convert to the compact format once
     } catch (e) {
       console.error('[vault-chat] failed to load index', e);
       new Notice('Vault chat: could not load the saved index, it will be rebuilt.');
     }
   }
 
+  /**
+   * Save the index: chunk text and file info in index.json, vectors in index.bin (int8 by default,
+   * a quarter of the size of float32 with practically the same search results). Both carry the
+   * same random token so a half-finished save is detected on load.
+   */
   async saveIndex() {
     if (this.saveTimer) { window.clearTimeout(this.saveTimer); this.saveTimer = null; }
     const files = {};
+    const vecs = [];
+    let dims = 0;
     for (const [path, f] of Object.entries(this.index.files)) {
+      const chunks = f.chunks.filter((c) => c.vec && c.vec.length);
+      for (const c of chunks) { if (!dims) dims = c.vec.length; vecs.push(c.vec); }
       files[path] = {
         mtime: f.mtime,
         kind: f.kind || 'note',
         noText: f.noText || undefined,
         quick: f.quick || undefined,
-        chunks: f.chunks.map((c) => ({ heading: c.heading, text: c.text, vec: c.b64 || (c.b64 = f32ToB64(c.vec)) })),
+        chunks: chunks.map((c) => ({ heading: c.heading, text: c.text })),
       };
     }
+    if (vecs.some((v) => v.length !== dims)) throw new Error('The index has vectors of different sizes; rebuild it from scratch.');
+    const token = Math.floor(Math.random() * 0xffffffff) >>> 0;
+    const quant = this.settings.indexQuantize === 'f32' ? 'f32' : 'int8';
+    await this.app.vault.adapter.writeBinary(this.indexBinPath, encodeVectors(vecs, dims, quant, token));
     const data = JSON.stringify({
-      version: INDEX_VERSION, embedModel: this.index.embedModel, files, imageDescs: this.index.imageDescs || {},
+      version: INDEX_VERSION, token, dims, quant, embedModel: this.index.embedModel, files, imageDescs: this.index.imageDescs || {},
     });
     await this.app.vault.adapter.write(this.indexPath, data);
   }
@@ -832,7 +863,7 @@ export class VaultChatPlugin extends Plugin {
     const store = (job) => {
       this.index.files[job.file.path] = {
         mtime: job.file.stat.mtime, kind: job.kind, noText: job.noText || undefined,
-        chunks: job.chunks.map((c, i) => Object.assign({ heading: c.heading, text: c.text, vec: job.vecs[i] }, job.b64s[i] ? { b64: job.b64s[i] } : {})),
+        chunks: job.chunks.map((c, i) => ({ heading: c.heading, text: c.text, vec: job.vecs[i] })),
       };
       done++;
       doneW += (job.w || 0) - (job.credited || 0);
@@ -879,10 +910,10 @@ export class VaultChatPlugin extends Plugin {
         // Quick-pass entries were just made with this model, so they're reused even on a full rebuild.
         const prev = this.index.files[file.path] && (reuse || this.index.files[file.path].quick) ? this.index.files[file.path] : null;
         if (prev && prev.chunks) for (const c of prev.chunks) if (c.vec) known.set(embedText(c), c);
-        const job = { file, kind, chunks, vecs: new Array(chunks.length), b64s: new Array(chunks.length), left: 0, w: weight(file), credited: 0 };
+        const job = { file, kind, chunks, vecs: new Array(chunks.length), left: 0, w: weight(file), credited: 0 };
         texts.forEach((t, i) => {
           const k = known.get(t);
-          if (k) { job.vecs[i] = k.vec; job.b64s[i] = k.b64; reused++; } else { job.left++; queue.push({ job, i, text: t }); }
+          if (k) { job.vecs[i] = k.vec; reused++; } else { job.left++; queue.push({ job, i, text: t }); }
         });
         job.credited = job.w * (1 - job.left / chunks.length); doneW += job.credited;
         if (job.left) jobs.push(job); else store(job);
@@ -911,7 +942,7 @@ export class VaultChatPlugin extends Plugin {
     const flush = async () => {
       if (!pending.length) return;
       const vecs = await this.embed(pending.map((p) => p.texts[0]));
-      pending.forEach((p, i) => store({ file: p.file, kind: 'image', chunks: p.chunks, vecs: [vecs[i]], b64s: [], w: weight(p.file) }));
+      pending.forEach((p, i) => store({ file: p.file, kind: 'image', chunks: p.chunks, vecs: [vecs[i]], w: weight(p.file) }));
       pending = [];
       pendingCount = 0;
       progress();
@@ -1005,59 +1036,185 @@ export class VaultChatPlugin extends Plugin {
 
   /* ------------------------------ search ----------------------------- */
 
+  /**
+   * The searchable view of the index, rebuilt after the index changes: one entry per chunk, the
+   * vectors in the same order, and a keyword index built the first time it's needed.
+   */
   getFlat() {
     if (!this.flat) {
       const flat = [];
       for (const [path, f] of Object.entries(this.index.files)) {
         // Files from the quick first pass: say that the contents aren't indexed yet.
         const hint = f.quick ? '\n(Only the name and properties are indexed so far. Use read_note for the contents.)' : '';
-        f.chunks.forEach((c, idx) => flat.push({ path, idx, kind: f.kind || 'note', heading: c.heading, text: (c.text === NAME_ONLY ? '' : c.text) + hint, vec: c.vec }));
+        f.chunks.forEach((c, idx) => flat.push({ path, idx, kind: f.kind || 'note', heading: c.heading, text: (c.text === NAME_ONLY ? '' : c.text) + hint, vec: c.vec, chunk: c }));
       }
       this.flat = flat;
+      this.flatVecs = flat.map((c) => c.vec);
     }
     return this.flat;
   }
 
   /**
-   * Find the chunks most similar to `query`.
-   * relevance 'strict' / 'balanced': keep only chunks that stand out from the rest of the vault for
-   * this query (z-score against all chunks) and are close to the best match; 'off': plain top-k.
-   * perNote: at most this many chunks from one file. The result has a `.meta` with the score
-   * statistics and each file's best score, used to judge whether the open window is related.
+   * The keyword index, in step with the current chunks, or null while a large build is still
+   * running in the background (search is semantic-only until then). The index is keyed by chunk
+   * objects, which survive index changes, so after an edit only new chunks are tokenized.
    */
-  async search(query, k, { relevance = 'off', perNote = 0 } = {}) {
+  async keywordIndex() {
     const flat = this.getFlat();
-    const empty = Object.assign([], { meta: { n: 0, bestByPath: new Map() } });
-    if (!flat.length) return empty;
-    const { query: qp } = embedPrefixes(this.settings.embedModel);
-    const [qv] = await this.embed([qp + query]);
-    const scored = flat.map((c) => ({ c, score: dot(qv, c.vec) }));
-    scored.sort((a, b) => b.score - a.score);
-    const n = scored.length;
-    // Median and MAD instead of mean and standard deviation: a handful of strong matches must not
-    // drag the baseline up and hide themselves. z = how far a score sits above the typical chunk.
-    const asc = scored.map((s) => s.score).reverse();
-    const median = asc[Math.floor(n / 2)];
-    const dev = asc.map((x) => Math.abs(x - median)).sort((a, b) => a - b);
-    const spread = 1.4826 * dev[Math.floor(n / 2)] || 0;
-    const best = scored[0].score;
-    const bestByPath = new Map();
-    for (const s of scored) if (!bestByPath.has(s.c.path)) bestByPath.set(s.c.path, s.score);
-    const z = (score) => (spread > 1e-6 ? (score - median) / spread : 0);
-    let list = scored;
-    if (relevance !== 'off') {
-      const cfg = relevance === 'strict' ? { z: 3.5, margin: 0.08 } : { z: 2.5, margin: 0.15 };
-      // In tiny vaults the statistics mean little; rely on closeness to the best match only.
-      list = scored.filter((s) => s.score >= best - cfg.margin && (n < 30 || z(s.score) >= cfg.z));
-      // Safety net: if nothing passes but the best match still clearly stands out, keep just that one.
-      if (!list.length && n >= 30 && z(best) >= 2) list = [scored[0]];
+    if (!this.kw) this.kw = new Bm25Index();
+    if (this.kwFor === flat) return this.kw;
+    const kw = this.kw;
+    const keys = flat.map((f) => f.chunk);
+    let missing = 0;
+    for (const k of keys) if (!kw.has(k)) missing++;
+    if (missing <= 2000) {
+      // Small change: update right away (tens of milliseconds).
+      await kw.sync(keys, (c) => this.keywordText(c, flat));
+      this.kwFor = flat;
+      return kw;
     }
+    this.buildKeywordIndexInBackground();
+    return null;
+  }
+
+  /** Text a chunk is keyword-indexed as: file name, heading, text. */
+  keywordText(chunk, flat) {
+    if (!this.kwPaths || this.kwPathsFor !== flat) {
+      this.kwPaths = new Map(flat.map((f) => [f.chunk, f.path]));
+      this.kwPathsFor = flat;
+    }
+    const path = this.kwPaths.get(chunk) || '';
+    const name = path.split('/').pop().replace(/\.[^.]+$/, '');
+    return `${name}\n${chunk.heading || ''}\n${chunk.text === NAME_ONLY ? '' : chunk.text}`;
+  }
+
+  /** Build the keyword index in slices, yielding to Obsidian between them; resumes where it stopped if the index changes meanwhile. */
+  buildKeywordIndexInBackground() {
+    if (this.kwBuild || this.settings.keywordSearch === false) return this.kwBuild;
+    this.kwBuild = (async () => {
+      const started = Date.now();
+      if (!this.kw) this.kw = new Bm25Index();
+      for (;;) {
+        const target = this.getFlat();
+        const ok = await this.kw.sync(target.map((f) => f.chunk), (c) => this.keywordText(c, target), {
+          yieldFn: () => new Promise((r) => window.setTimeout(r, 0)),
+          isStale: () => this.flat !== target,
+        });
+        if (ok && this.flat === target) { this.kwFor = target; break; }
+      }
+      console.log(`[vault-chat] keyword index ready: ${this.kw.n} chunks in ${((Date.now() - started) / 1000).toFixed(1)} s`);
+    })().catch((e) => console.warn('[vault-chat] keyword index failed', e)).finally(() => { this.kwBuild = null; });
+    return this.kwBuild;
+  }
+
+  /** What filters look at for one file: kind, modified time, tags and properties from Obsidian's cache. */
+  fileInfo(path, kind) {
+    const file = this.app.vault.getAbstractFileByPath(path);
+    const cache = file instanceof TFile ? this.app.metadataCache.getFileCache(file) : null;
+    const fm = (cache && cache.frontmatter) || {};
+    const tags = new Set();
+    for (const t of (cache && cache.tags) || []) tags.add(String(t.tag).replace(/^#/, '').toLowerCase());
+    const fmTags = fm.tags || fm.tag;
+    for (const t of Array.isArray(fmTags) ? fmTags : fmTags ? String(fmTags).split(/[,\s]+/) : []) if (t) tags.add(String(t).replace(/^#/, '').toLowerCase());
+    return { path, kind, mtime: file instanceof TFile ? file.stat.mtime : 0, tags: [...tags], frontmatter: fm };
+  }
+
+  /** 1 for chunks whose file passes the filters, 0 for the rest; null when there are no filters. */
+  filterMask(flat, filters) {
+    const f = normalizeFilters(filters);
+    if (!f) return null;
+    const mask = new Uint8Array(flat.length);
+    const byPath = new Map();
+    flat.forEach((c, i) => {
+      let ok = byPath.get(c.path);
+      if (ok === undefined) { ok = matchesFilters(this.fileInfo(c.path, c.kind), f); byPath.set(c.path, ok); }
+      mask[i] = ok ? 1 : 0;
+    });
+    return mask;
+  }
+
+  /**
+   * Find the chunks that best answer `query`: semantic (embedding) matches and keyword (BM25)
+   * matches, combined by rank, with notes linked to the best matches lifted a little, and
+   * optionally reordered by a reranking model.
+   * relevance 'strict' / 'balanced': keep only matches that stand out for this query (semantic:
+   * z-score against all chunks and closeness to the best match; keyword: close to the best keyword
+   * match); 'off': plain top-k. perNote: at most this many chunks from one file. filters: see
+   * normalizeFilters (folder, tag, after, before, property, kind).
+   * The result has a `.meta` with the semantic score statistics and each file's best score, used
+   * to judge whether the open window is related.
+   */
+  async search(query, k, { relevance = 'off', perNote = 0, filters = null } = {}) {
+    const flat = this.getFlat();
+    const empty = Object.assign([], { meta: { n: 0, bestByPath: new Map(), z: () => 0, best: 0 } });
+    if (!flat.length) return empty;
+    const s = this.settings;
+    const mask = this.filterMask(flat, filters);
+    if (mask && !mask.some((x) => x)) return empty;
+    const { query: qp } = embedPrefixes(s.embedModel);
+    const [qv] = await this.embed([qp + query]);
+    const vec = scoreVectors(qv, this.flatVecs, mask);
+    const kwWeight = s.keywordSearch === false ? 0 : Math.max(0, Math.min(2, Number(s.keywordWeight ?? 1)));
+    const kwIndex = kwWeight > 0 ? await this.keywordIndex() : null;
+    const kw = kwIndex ? kwIndex.score(query, mask) : null;
+    const rerankOn = !!s.rerankModel;
+    const pool = Math.max(k * (perNote > 0 ? 4 : 2), rerankOn ? Number(s.rerankCandidates) || 30 : 0, 20);
+    const { ids, stats } = fuseRankings({
+      vec, kw, relevance, kwWeight, limit: pool,
+      pathOf: (i) => flat[i].path,
+      linkGraph: this.app.metadataCache.resolvedLinks,
+      linkBoost: Math.max(0, Number(s.linkBoost ?? 0.5)),
+    });
+    let list = ids;
     if (perNote > 0) {
       const count = new Map();
-      list = list.filter((s) => { const c = (count.get(s.c.path) || 0) + 1; count.set(s.c.path, c); return c <= perNote; });
+      list = list.filter((i) => { const c = (count.get(flat[i].path) || 0) + 1; count.set(flat[i].path, c); return c <= perNote; });
     }
-    const hits = /** @type {any} */ (list.slice(0, k).map((s) => Object.assign({ score: s.score }, s.c)));
-    hits.meta = { n, median, spread, best, bestByPath, z };
+    if (rerankOn && list.length > 1) list = await this.rerank(query, list.map((i) => flat[i]), list);
+    const bestByPath = new Map();
+    flat.forEach((c, i) => { const v = vec[i]; if (Number.isFinite(v) && !(bestByPath.get(c.path) >= v)) bestByPath.set(c.path, v); });
+    const hits = /** @type {any} */ (list.slice(0, k).map((i) => Object.assign({ score: vec[i], keywordScore: kw ? kw[i] : 0 }, flat[i])));
+    hits.meta = { n: stats.n, median: stats.median, spread: stats.spread, best: stats.best, bestByPath, z: stats.z };
     return hits;
+  }
+
+  /**
+   * Reorder candidates with the reranking model. OpenAI-compatible servers with a /rerank endpoint
+   * use it; other models (e.g. on Ollama, which has no rerank API) are asked once to order the
+   * passages. On any failure the order is kept as it was.
+   */
+  async rerank(query, chunks, ids) {
+    const ref = this.settings.rerankModel;
+    try {
+      const { prov, model } = this.resolveRef(ref, 'reranking');
+      const docs = chunks.map((c) => `${c.path}${c.heading ? ' > ' + c.heading : ''}\n${c.text}`.slice(0, 1500));
+      let order = null;
+      // Dedicated reranking models answer on /rerank; chat models on the same server don't.
+      if (prov instanceof OpenAIProvider) {
+        try {
+          const scores = await prov.rerank(model, query, docs);
+          order = scores.map((sc, i) => [sc, i]).sort((a, b) => b[0] - a[0]).map((x) => x[1]);
+        } catch (e) {
+          if (!/no rerank endpoint/.test(e.message)) throw e;
+        }
+      }
+      if (!order) {
+        const list = docs.map((d, i) => `[${i}] ${d.slice(0, 600).replace(/\s+/g, ' ')}`).join('\n\n');
+        const think = (await this.supportsThinking(ref)) ? false : undefined;
+        const res = await prov.chat(model, [
+          { role: 'system', content: 'You rank passages by how well they answer a search query. Reply with only a JSON array of passage numbers, most relevant first, leaving out irrelevant ones.' },
+          { role: 'user', content: `Query: ${query}\n\nPassages:\n${list}` },
+        ], { temperature: 0, stream: false, think });
+        const m = /\[[\d,\s]*\]/.exec(String(res.content || '').replace(/<think>[\s\S]*?<\/think>/g, ''));
+        const picked = m ? JSON.parse(m[0]).filter((i) => Number.isInteger(i) && i >= 0 && i < docs.length) : [];
+        if (!picked.length) return ids;
+        // Passages the model left out keep their order, after the ones it picked.
+        order = [...new Set([...picked, ...docs.map((_, i) => i)])];
+      }
+      return order.map((i) => ids[i]);
+    } catch (e) {
+      console.warn('[vault-chat] reranking failed, keeping the original order:', e.message);
+      return ids;
+    }
   }
 }

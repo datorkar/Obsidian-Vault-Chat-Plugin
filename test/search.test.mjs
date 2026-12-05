@@ -150,3 +150,47 @@ test('vector storage round trip (f32 exact, int8 close)', () => {
   assert.throws(() => decodeVectors(new ArrayBuffer(4)), /truncated/);
   assert.throws(() => decodeVectors(new ArrayBuffer(64)), /unknown format/);
 });
+
+test('parseInlineFilters pulls filters out of a message', async () => {
+  const { parseInlineFilters } = await import('../src/search.js');
+  const r = parseInlineFilters('pricing decisions folder:"Work/Clients" tag:#acme after:30d kind:pdfs');
+  assert.equal(r.query, 'pricing decisions');
+  assert.deepEqual(r.filters, { folder: 'Work/Clients', tag: ['#acme'], after: '30d', kind: 'pdf' });
+  assert.deepEqual(parseInlineFilters('just a question'), { query: 'just a question', filters: null });
+  // Things that only look like filters stay in the text.
+  assert.equal(parseInlineFilters('meet after:lunch at 3').query, 'meet after:lunch at 3');
+  assert.equal(parseInlineFilters('url https://x.com/a:b').filters, null);
+});
+
+test('Bm25Index: incremental updates score like a fresh build', async () => {
+  const rand = rng(7);
+  const words = 'red green blue cyan magenta yellow black white gray orange purple brown'.split(' ');
+  const text = () => Array.from({ length: 30 }, () => words[Math.floor(rand() * words.length)]).join(' ');
+  let docs = Array.from({ length: 3000 }, (_, i) => ({ id: i, text: text() }));
+  const ix = new Bm25Index();
+  await ix.sync(docs, (d) => d.text, { yieldFn: () => Promise.resolve(), slice: 500 });
+  // Remove 1500 documents (forces a compaction), change 10, add 5.
+  docs = docs.filter((d) => d.id % 2 === 0);
+  for (let i = 0; i < 10; i++) docs[i * 7] = { id: `c${i}`, text: text() };
+  for (let i = 0; i < 5; i++) docs.push({ id: `n${i}`, text: 'ultraviolet ' + text() });
+  await ix.sync(docs, (d) => d.text);
+  assert.equal(ix.dead < 1000, true, 'compacted');
+  const fresh = new Bm25Index(docs.map((d) => d.text));
+  for (const q of ['red blue', 'ultraviolet', 'magenta black gray', 'nothing']) {
+    const a = ix.score(q); const b = fresh.score(q);
+    assert.equal(a.length, b.length);
+    for (let i = 0; i < a.length; i++) assert.ok(Math.abs(a[i] - b[i]) < 1e-4, `${q} @${i}: ${a[i]} vs ${b[i]}`);
+  }
+  assert.equal(ix.n, docs.length);
+});
+
+test('Bm25Index.sync stops early when stale', async () => {
+  const docs = Array.from({ length: 50 }, (_, i) => ({ id: i, text: 'word ' + i }));
+  const ix = new Bm25Index();
+  let calls = 0;
+  const ok = await ix.sync(docs, (d) => d.text, { yieldFn: async () => { calls++; }, slice: 10, isStale: () => calls >= 2 });
+  assert.equal(ok, false);
+  assert.ok(ix.n >= 20 && ix.n < 50);
+  assert.equal(await ix.sync(docs, (d) => d.text), true, 'a later sync finishes from there');
+  assert.equal(ix.n, 50);
+});
