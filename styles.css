@@ -95,6 +95,7 @@ details.vco-thinking > summary:hover { color: var(--text-muted); }
 .vco-score { color: var(--text-faint); }
 
 .vco-footer {
+  position: relative;
   border-top: 1px solid var(--background-modifier-border);
   /* --vco-bottom-inset = how much of the panel Obsidian's floating status bar covers (set from main.js). */
   padding: 8px 12px calc(16px + var(--vco-bottom-inset, 0px) + env(safe-area-inset-bottom, 0px));
@@ -272,3 +273,40 @@ a.vco-cite { cursor: pointer; text-decoration: none; font-size: 0.85em; vertical
 .vco-setup-cmd { display: flex; gap: 8px; align-items: center; margin-top: 8px; padding: 6px 8px; border-radius: 6px; background: var(--background-secondary); color: var(--text-normal); }
 .vco-setup-cmd code { flex: 1; font-size: var(--font-ui-smaller); overflow-wrap: anywhere; }
 .vco-setup-actions { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; }
+
+/* @ mentions */
+.vco-mentions {
+  position: absolute; left: 12px; right: 12px; bottom: calc(100% - 4px); z-index: 20;
+  background: var(--background-primary); border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m); box-shadow: var(--shadow-s); padding: 4px; max-height: 280px; overflow-y: auto;
+}
+.vco-mentions.vco-hidden { display: none; }
+.vco-mention { display: flex; align-items: center; gap: 6px; padding: 4px 8px; border-radius: var(--radius-s); cursor: pointer; font-size: var(--font-ui-small); }
+.vco-mention.is-selected, .vco-mention:hover { background: var(--background-modifier-hover); }
+.vco-mention-icon { display: flex; color: var(--text-muted); }
+.vco-mention-icon svg { width: 14px; height: 14px; }
+.vco-mention-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.vco-mention-path { margin-left: auto; color: var(--text-faint); font-size: var(--font-ui-smaller); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 45%; }
+
+/* saved chats */
+.vco-history-modal .vco-history-search { width: 100%; margin-bottom: 8px; }
+.vco-history-list { max-height: 60vh; overflow-y: auto; }
+.vco-history-row { display: flex; align-items: center; gap: 4px; padding: 6px 8px; border-radius: var(--radius-s); }
+.vco-history-row:hover { background: var(--background-modifier-hover); }
+.vco-history-row.is-current .vco-history-title { font-weight: var(--font-semibold); }
+.vco-history-main { flex: 1; min-width: 0; cursor: pointer; }
+.vco-history-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.vco-history-meta { font-size: var(--font-ui-smaller); color: var(--text-muted); }
+.vco-history-rename { width: 100%; }
+.vco-msg-images-note { font-size: var(--font-ui-smaller); color: var(--text-muted); margin-top: 4px; }
+.vco-saved-note { margin: 4px 0; }
+
+/* rewrite selection */
+.vco-rewrite-row { display: flex; gap: 8px; margin-bottom: 6px; }
+.vco-rewrite-instr { width: 100%; resize: vertical; }
+.vco-rewrite-out {
+  white-space: pre-wrap; margin: 8px 0; padding: 8px 10px; min-height: 80px; max-height: 50vh; overflow-y: auto;
+  border: 1px solid var(--background-modifier-border); border-radius: var(--radius-s); background: var(--background-secondary);
+  font-size: var(--font-ui-small);
+}
+.vco-rewrite-bar { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }

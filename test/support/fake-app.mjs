@@ -15,6 +15,8 @@ export function fakeApp({ files = {}, links = {} } = {}) {
         write: async (p, d) => { store.set(p, d); },
         readBinary: async (p) => { const b = store.get(p); return b.slice(0); },
         writeBinary: async (p, d) => { store.set(p, d.slice(0)); },
+        mkdir: async (p) => { store.set(p, '<dir>'); },
+        remove: async (p) => { store.delete(p); },
       },
       getAbstractFileByPath: (p) => vaultFiles.get(p) || null,
       getMarkdownFiles: () => [...vaultFiles.values()].filter((f) => f.extension === 'md'),

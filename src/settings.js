@@ -416,6 +416,13 @@ export class VaultChatSettingTab extends PluginSettingTab {
         this.display();
       }));
     }
+    containerEl.createEl('h3', { text: 'Chats' });
+    new Setting(containerEl).setName('Save chats')
+      .setDesc('Keep conversations so you can reopen and continue them (history button in the chat panel). Stored in the plugin folder, not in your notes.')
+      .addToggle((t) => t.setValue(p.settings.saveChats !== false).onChange(async (v) => { p.settings.saveChats = v; await p.saveSettings(); }));
+    text('Saved chats to keep', 'The oldest are deleted beyond this number.', 'maxSavedChats', { number: true });
+    text('Folder for chats saved as notes', '"Save chat as note" puts notes here.', 'chatExportFolder');
+
     containerEl.createEl('h3', { text: 'Research' });
     containerEl.createEl('p', { cls: 'setting-item-description vco-section-note', text: 'Tick "Research" in the chat panel for a planned, multi-step answer: the model proposes sub-questions, you edit them, then each is searched in your vault and on the web, every source is read in its own small model call, and the model writes a cited report you can save as a note. Works with small models and without tool support.' });
     text('Sub-questions in a plan', 'At most this many (2–8). More means a more thorough report and a longer run.', 'researchQuestions', { number: true });

@@ -6,12 +6,16 @@ import { IMAGE_INDEX_PROMPT, isImageExt } from './helpers.js';
 import { NAME_ONLY, b64ToF32, bytesToB64, chunkMarkdown, embedPrefixes, embedTextFor, extractPdfText, fileKind, normalizeVec, pdfHasText, pdfPagesToMarkdown, propertiesChunk } from './indexing.js';
 import { Bm25Index, decodeVectors, encodeVectors, fuseRankings, matchesFilters, normalizeFilters, scoreVectors } from './search.js';
 import { OllamaSetupModal } from './installer.js';
-import { ToolListModal, ToolLogModal } from './modals.js';
+import { RewriteModal, ToolListModal, ToolLogModal } from './modals.js';
 import { OllamaProvider, OpenAIProvider, guessCaps, makeRef, parseRef } from './providers.js';
 import { VaultChatSettingTab } from './settings.js';
+import { ChatStore, chatToMarkdown } from './chats.js';
 import { SEARX_LIST_URL, WEB_UA, browserHeaders, parseSearxHtml, rankSearxInstances, withTimeout } from './web.js';
 
 /* ------------------------------ plugin ----------------------------- */
+
+const SELECTION_ACTIONS = { ask: 'Ask about selection', explain: 'Explain selection', summarize: 'Summarize selection', related: 'Find related notes', rewrite: 'Rewrite selection…' };
+const SELECTION_ICONS = { ask: 'message-square', explain: 'lightbulb', summarize: 'list', related: 'link', rewrite: 'pencil' };
 
 export class VaultChatPlugin extends Plugin {
   async onload() {
@@ -21,6 +25,7 @@ export class VaultChatPlugin extends Plugin {
     this.indexing = false;
     this.pendingPaths = new Set();
     this.pendingTimer = null;
+    this.chats = new ChatStore(this);
 
     this.statusEl = this.addStatusBarItem();
     this.statusEl.addClass('vco-status');
@@ -35,6 +40,25 @@ export class VaultChatPlugin extends Plugin {
     this.addCommand({ id: 'show-tools', name: 'Show the tools the model can use', callback: () => new ToolListModal(this.app, this).open() });
     this.addCommand({ id: 'show-tool-log', name: 'Show recent tool calls', callback: () => new ToolLogModal(this.app, this).open() });
 
+    // Selected text in a note: ask, explain, summarize, find related notes, rewrite.
+    for (const [kind, name] of Object.entries(SELECTION_ACTIONS)) {
+      this.addCommand({
+        id: `selection-${kind}`, name: `Selection: ${name}`,
+        editorCheckCallback: (checking, editor, view) => {
+          if (!editor.getSelection().trim()) return false;
+          if (!checking) this.selectionAction(kind, editor, view);
+          return true;
+        },
+      });
+    }
+    this.registerEvent(this.app.workspace.on('editor-menu', (menu, editor, view) => {
+      if (!editor.getSelection().trim()) return;
+      menu.addSeparator();
+      for (const [kind, name] of Object.entries(SELECTION_ACTIONS)) {
+        menu.addItem((item) => item.setTitle(`Vault chat: ${name}`).setIcon(SELECTION_ICONS[kind]).onClick(() => this.selectionAction(kind, editor, view)));
+      }
+    }));
+
     this.addSettingTab(new VaultChatSettingTab(this.app, this));
 
     this.app.workspace.onLayoutReady(async () => {
@@ -48,6 +72,16 @@ export class VaultChatPlugin extends Plugin {
       }
       if (this.settings.autoIndex) this.buildIndex({ full: false, quiet: true });
     });
+  }
+
+  /** Write a chat as a Markdown note (in the chat export folder); returns the new file. */
+  async exportChatNote(chat) {
+    const folder = normalizePath(String(this.settings.chatExportFolder || 'Vault Chat').trim() || 'Vault Chat');
+    const name = String(chat.title || 'Chat').replace(/[\\/:*?"<>|#^[\]]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80) || 'Chat';
+    if (!this.app.vault.getAbstractFileByPath(folder)) await this.app.vault.createFolder(folder).catch(() => {});
+    let path = normalizePath(`${folder}/${name}.md`);
+    for (let i = 2; this.app.vault.getAbstractFileByPath(path); i++) path = normalizePath(`${folder}/${name} ${i}.md`);
+    return this.app.vault.create(path, chatToMarkdown(chat));
   }
 
   /* ------------------------------ setup ------------------------------ */
@@ -244,6 +278,7 @@ export class VaultChatPlugin extends Plugin {
     return normalizePath(`${this.manifest.dir}/index.bin`);
   }
 
+  /** Open (or show) the chat panel; returns its ChatView. */
   async activateView() {
     const { workspace } = this.app;
     let leaf = workspace.getLeavesOfType(VIEW_TYPE)[0];
@@ -251,7 +286,26 @@ export class VaultChatPlugin extends Plugin {
       leaf = workspace.getRightLeaf(false);
       await leaf.setViewState({ type: VIEW_TYPE, active: true });
     }
-    workspace.revealLeaf(leaf);
+    await workspace.revealLeaf(leaf);
+    return /** @type {ChatView} */ (leaf.view);
+  }
+
+  /** Act on the text selected in an editor (editor menu and commands). */
+  async selectionAction(kind, editor, view) {
+    const sel = editor.getSelection().trim();
+    if (!sel || !this.requireConfigured()) return;
+    if (kind === 'rewrite') { new RewriteModal(this.app, this, editor, view && view.file).open(); return; }
+    const chat = await this.activateView();
+    if (!chat || typeof chat.askWith !== 'function') return;
+    const from = view && view.file ? ` (from ${view.file.basename})` : '';
+    const quote = (sel.length > 6000 ? sel.slice(0, 6000) + '…' : sel).replace(/\n/g, '\n> ');
+    const lead = {
+      ask: `About this passage${from}:`,
+      explain: `Explain this passage${from}:`,
+      summarize: `Summarize this passage${from} in a few bullet points:`,
+      related: `Which notes in my vault are related to this passage${from}, and how? Cite them.`,
+    }[kind];
+    chat.askWith(`${lead}\n\n> ${quote}\n\n`, { send: kind !== 'ask' });
   }
 
   setStatus(text) {

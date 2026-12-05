@@ -31,7 +31,7 @@ __export(main_exports, {
 module.exports = __toCommonJS(main_exports);
 
 // src/plugin.js
-var import_obsidian8 = require("obsidian");
+var import_obsidian9 = require("obsidian");
 
 // src/helpers.js
 var _SourceRegister = class _SourceRegister {
@@ -708,7 +708,7 @@ function canvasId() {
 __name(canvasId, "canvasId");
 
 // src/chat-view.js
-var import_obsidian6 = require("obsidian");
+var import_obsidian7 = require("obsidian");
 
 // src/constants.js
 var VIEW_TYPE = "vault-chat-ollama-view";
@@ -800,6 +800,11 @@ var DEFAULT_SETTINGS = {
   // vault excerpts per sub-question
   researchFolder: "Research",
   // where "Save as note" puts reports
+  saveChats: true,
+  // keep conversations (chat history button)
+  maxSavedChats: 200,
+  chatExportFolder: "Vault Chat",
+  // where "Save chat as note" puts chats
   researchReportThinking: "short"
   // thinking before the report: 'off', 'short' (capped) or 'full' (as the Thinking toggle) // { ranked: [url], ms: { url: ms }, at } — the picked public instances
 };
@@ -2508,6 +2513,226 @@ Turned off in settings: ${off.join(", ")}` : "");
 };
 __name(_ToolListModal, "ToolListModal");
 var ToolListModal = _ToolListModal;
+var _ChatHistoryModal = class _ChatHistoryModal extends import_obsidian4.Modal {
+  constructor(app, plugin, view) {
+    super(app);
+    this.plugin = plugin;
+    this.view = view;
+  }
+  async onOpen() {
+    this.modalEl.addClass("vco-modal", "vco-history-modal");
+    const { contentEl } = this;
+    contentEl.createEl("h3", { text: "Chat history" });
+    if (this.plugin.settings.saveChats === false) contentEl.createDiv({ cls: "vco-modal-note", text: "Saving chats is turned off in settings, so new chats aren't added here." });
+    const search = contentEl.createEl("input", { type: "search", cls: "vco-history-search", attr: { placeholder: "Search chats\u2026" } });
+    this.listEl = contentEl.createDiv({ cls: "vco-history-list" });
+    this.chats = await this.plugin.chats.list();
+    search.oninput = () => this.render(search.value);
+    this.render("");
+    search.focus();
+  }
+  render(q) {
+    const el = this.listEl;
+    el.empty();
+    const words = String(q || "").toLowerCase().split(/\s+/).filter(Boolean);
+    const list = this.chats.filter((c) => words.every((w) => String(c.title || "").toLowerCase().includes(w)));
+    if (!list.length) {
+      el.createDiv({ cls: "vco-modal-note", text: this.chats.length ? "No chats match." : "No saved chats yet." });
+      return;
+    }
+    for (const c of list) {
+      const row = el.createDiv({ cls: `vco-history-row${c.id === this.view.chatId ? " is-current" : ""}` });
+      const main = row.createDiv({ cls: "vco-history-main" });
+      main.createDiv({ cls: "vco-history-title", text: c.title || "Untitled chat" });
+      main.createDiv({ cls: "vco-history-meta", text: `${new Date(c.updated || c.created || 0).toLocaleString()} \xB7 ${c.turns || 0} question${c.turns === 1 ? "" : "s"}` });
+      main.onclick = async () => {
+        try {
+          await this.view.loadChat(c.id);
+          this.close();
+        } catch (e) {
+          new import_obsidian4.Notice(`Vault chat: couldn't open the chat: ${e.message}`);
+        }
+      };
+      const btn = /* @__PURE__ */ __name((icon, label, fn) => {
+        const b = row.createEl("button", { cls: "clickable-icon", attr: { "aria-label": label } });
+        try {
+          (0, import_obsidian4.setIcon)(b, icon);
+        } catch (_) {
+          b.setText(label);
+        }
+        b.onclick = async (e) => {
+          e.stopPropagation();
+          try {
+            await fn();
+          } catch (err) {
+            new import_obsidian4.Notice(`Vault chat: ${err.message}`);
+          }
+        };
+      }, "btn");
+      btn("pencil", "Rename", async () => {
+        const titleEl = main.querySelector(".vco-history-title");
+        const input = createEl("input", { type: "text", cls: "vco-history-rename", value: c.title || "" });
+        titleEl.replaceWith(input);
+        input.focus();
+        input.select();
+        input.onclick = (e) => e.stopPropagation();
+        const done = /* @__PURE__ */ __name(async (save) => {
+          input.onblur = null;
+          const title = input.value.trim();
+          if (save && title && title !== c.title) {
+            await this.plugin.chats.rename(c.id, title);
+            if (c.id === this.view.chatId) this.view.chatTitle = title;
+            c.title = title;
+          }
+          this.render(q);
+        }, "done");
+        input.onkeydown = (e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            done(true);
+          } else if (e.key === "Escape") {
+            e.preventDefault();
+            e.stopPropagation();
+            done(false);
+          }
+        };
+        input.onblur = () => done(true);
+      });
+      btn("file-down", "Save as note", async () => {
+        const f = await this.plugin.exportChatNote(await this.plugin.chats.load(c.id));
+        new import_obsidian4.Notice(`Vault chat: saved ${f.path}`);
+      });
+      btn("trash-2", "Delete", async () => {
+        if (!window.confirm(`Delete "${c.title}"?`)) return;
+        await this.plugin.chats.remove(c.id);
+        this.chats = this.chats.filter((x) => x.id !== c.id);
+        if (c.id === this.view.chatId) this.view.chatId = null;
+        this.render(q);
+      });
+    }
+  }
+  onClose() {
+    this.contentEl.empty();
+  }
+};
+__name(_ChatHistoryModal, "ChatHistoryModal");
+var ChatHistoryModal = _ChatHistoryModal;
+var REWRITE_PRESETS = {
+  clearer: "Rewrite this to be clearer and easier to read. Keep the meaning, the language and the Markdown formatting.",
+  shorter: "Make this shorter and more concise. Keep the key points, the language and the Markdown formatting.",
+  grammar: "Fix spelling, grammar and punctuation only. Change nothing else.",
+  formal: "Rewrite this in a more formal, professional tone. Keep the meaning and the Markdown formatting.",
+  casual: "Rewrite this in a more casual, friendly tone. Keep the meaning and the Markdown formatting.",
+  bullets: "Turn this into a well-organised bullet list.",
+  english: "Translate this into English. Keep the Markdown formatting."
+};
+var _RewriteModal = class _RewriteModal extends import_obsidian4.Modal {
+  constructor(app, plugin, editor, file) {
+    super(app);
+    this.plugin = plugin;
+    this.editor = editor;
+    this.file = file;
+    this.from = editor.getCursor("from");
+    this.to = editor.getCursor("to");
+    this.original = editor.getRange(this.from, this.to);
+    this.result = "";
+  }
+  onOpen() {
+    const { contentEl } = this;
+    this.modalEl.addClass("vco-modal", "vco-rewrite-modal");
+    contentEl.createEl("h3", { text: "Rewrite selection" });
+    const row = contentEl.createDiv({ cls: "vco-rewrite-row" });
+    const preset = row.createEl("select", { cls: "dropdown" });
+    for (const [k, label] of Object.entries({ clearer: "Clearer", shorter: "Shorter", grammar: "Fix spelling & grammar", formal: "More formal", casual: "More casual", bullets: "As a bullet list", english: "Translate to English", custom: "Custom\u2026" })) preset.createEl("option", { value: k, text: label });
+    const instr = contentEl.createEl("textarea", { cls: "vco-rewrite-instr", attr: { rows: "2" } });
+    instr.value = REWRITE_PRESETS.clearer;
+    preset.onchange = () => {
+      instr.value = REWRITE_PRESETS[preset.value] || "";
+      if (preset.value === "custom") instr.focus();
+    };
+    instr.oninput = () => {
+      if (instr.value !== REWRITE_PRESETS[preset.value]) preset.value = "custom";
+    };
+    this.out = contentEl.createDiv({ cls: "vco-rewrite-out", text: "" });
+    const bar = contentEl.createDiv({ cls: "vco-rewrite-bar" });
+    const go = bar.createEl("button", { cls: "mod-cta", text: "Rewrite" });
+    this.replaceBtn = bar.createEl("button", { text: "Replace selection" });
+    this.insertBtn = bar.createEl("button", { text: "Insert below" });
+    this.copyBtn = bar.createEl("button", { text: "Copy" });
+    this.setReady(false);
+    go.onclick = async () => {
+      if (this.abort) {
+        this.abort.abort();
+        return;
+      }
+      go.setText("Stop");
+      try {
+        await this.run(instr.value.trim() || REWRITE_PRESETS.clearer);
+      } finally {
+        go.setText("Rewrite again");
+        this.abort = null;
+      }
+    };
+    this.replaceBtn.onclick = () => this.apply("replace");
+    this.insertBtn.onclick = () => this.apply("insert");
+    this.copyBtn.onclick = async () => {
+      await navigator.clipboard.writeText(this.result);
+      new import_obsidian4.Notice("Copied.");
+    };
+  }
+  setReady(on) {
+    for (const b of [this.replaceBtn, this.insertBtn, this.copyBtn]) b.disabled = !on;
+  }
+  async run(instruction) {
+    const p = this.plugin;
+    this.setReady(false);
+    this.result = "";
+    this.out.setText("\u2026");
+    this.out.addClass("vco-live");
+    this.abort = new AbortController();
+    let text = "";
+    const show = /* @__PURE__ */ __name(() => {
+      this.out.setText(text.replace(/<think>[\s\S]*?(<\/think>|$)/g, "").trim() || "\u2026");
+    }, "show");
+    try {
+      const res = await p.chat([
+        { role: "system", content: "You rewrite text as instructed. Reply with only the rewritten text: no preamble, no quotes around it, no explanation." },
+        { role: "user", content: `${instruction}
+
+Text:
+${this.original}` }
+      ], (piece) => {
+        text += piece;
+        show();
+      }, this.abort.signal, null, { think: false });
+      this.result = String(res.content || text).replace(/<think>[\s\S]*?(<\/think>|$)/g, "").replace(/^```(?:markdown|md)?\n([\s\S]*?)\n```$/, "$1").trim();
+      this.out.setText(this.result || "(empty)");
+      this.setReady(!!this.result);
+    } catch (e) {
+      this.out.setText(e.name === "AbortError" ? "(stopped)" : `Error: ${e.message}`);
+    } finally {
+      this.out.removeClass("vco-live");
+    }
+  }
+  apply(how) {
+    const ed = this.editor;
+    if (ed.getRange(this.from, this.to) !== this.original) {
+      new import_obsidian4.Notice("The selected text changed meanwhile; copy the result instead.");
+      return;
+    }
+    if (how === "replace") ed.replaceRange(this.result, this.from, this.to);
+    else ed.replaceRange(`
+
+${this.result}`, this.to);
+    this.close();
+  }
+  onClose() {
+    if (this.abort) this.abort.abort();
+    this.contentEl.empty();
+  }
+};
+__name(_RewriteModal, "RewriteModal");
+var RewriteModal = _RewriteModal;
 
 // src/search.js
 function fold(s) {
@@ -4571,8 +4796,169 @@ ${body}` : body.replace(/^\n+/, "");
 __name(_VaultTools, "VaultTools");
 var VaultTools = _VaultTools;
 
+// src/chats.js
+var import_obsidian6 = require("obsidian");
+function slimSource(src) {
+  const out = {};
+  for (const k of ["path", "heading", "kind", "url", "title", "via"]) if (src[k] != null && src[k] !== "") out[k] = src[k];
+  return out;
+}
+__name(slimSource, "slimSource");
+function chatTitle(text) {
+  const t = String(text || "").replace(/@\[\[([^\]]+)\]\]/g, "$1").replace(/\s+/g, " ").trim();
+  if (!t) return "Untitled chat";
+  return t.length > 60 ? t.slice(0, 57).replace(/\s+\S*$/, "") + "\u2026" : t;
+}
+__name(chatTitle, "chatTitle");
+function newChatId(now = Date.now()) {
+  return `${new Date(now).toISOString().slice(0, 10)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+__name(newChatId, "newChatId");
+function chatToMarkdown(chat) {
+  const date = new Date(chat.created || Date.now()).toISOString().slice(0, 10);
+  const lines = [
+    "---",
+    "type: vault-chat",
+    `created: ${date}`,
+    chat.model ? `model: ${JSON.stringify(chat.model)}` : null,
+    "---",
+    "",
+    `# ${chat.title || "Chat"}`,
+    ""
+  ].filter((l) => l !== null);
+  const link = /* @__PURE__ */ __name((src) => src.url ? `[${String(src.title || src.url).replace(/[[\]]/g, "")}](${src.url})` : `[[${String(src.path || "").replace(/\.md$/, "")}${src.heading && (src.kind || "note") === "note" ? "#" + src.heading.split(" > ").pop() : ""}]]`, "link");
+  for (const m of chat.transcript || []) {
+    if (m.role === "user") {
+      lines.push(`## ${m.research ? "Research: " : ""}${String(m.text).split("\n")[0].slice(0, 120)}`);
+      if (String(m.text).includes("\n") || String(m.text).length > 120) lines.push("", `> ${String(m.text).replace(/\n/g, "\n> ")}`);
+      if (m.images && m.images.length) lines.push("", `*Images: ${m.images.join(", ")}*`);
+      lines.push("");
+    } else if (m.role === "assistant") {
+      lines.push(String(m.text || "").replace(/<think>[\s\S]*?(<\/think>|$)/g, "").trim() || "*(no answer)*", "");
+      if (m.actions && m.actions.length) lines.push(...m.actions.map((a) => `- ${a.kind === "edit" ? "\u270F\uFE0F" : "\u{1F50E}"} ${a.label}`), "");
+      const cited = new Set(m.cited || []);
+      const srcs = (m.sources || []).map((s, i) => ({ s, n: i + 1 })).filter((x) => cited.has(x.n));
+      if (srcs.length) lines.push("**Sources**", ...srcs.map(({ s, n }) => `${n}. ${link(s)}`), "");
+    } else if (m.role === "note") {
+      lines.push(`*${m.text}*`, "");
+    }
+  }
+  return lines.join("\n").replace(/\n{3,}/g, "\n\n").trimEnd() + "\n";
+}
+__name(chatToMarkdown, "chatToMarkdown");
+var _ChatStore = class _ChatStore {
+  /** @param {any} plugin needs app.vault.adapter and manifest.dir */
+  constructor(plugin) {
+    this.plugin = plugin;
+  }
+  get adapter() {
+    return this.plugin.app.vault.adapter;
+  }
+  get dir() {
+    return (0, import_obsidian6.normalizePath)(`${this.plugin.manifest.dir}/chats`);
+  }
+  path(id) {
+    return (0, import_obsidian6.normalizePath)(`${this.dir}/${String(id).replace(/[^a-zA-Z0-9_-]/g, "")}.json`);
+  }
+  get indexPath() {
+    return (0, import_obsidian6.normalizePath)(`${this.dir}/index.json`);
+  }
+  async ensureDir() {
+    if (!await this.adapter.exists(this.dir)) await this.adapter.mkdir(this.dir);
+  }
+  /** [{ id, title, created, updated, turns }], newest first. */
+  async list() {
+    try {
+      if (!await this.adapter.exists(this.indexPath)) return [];
+      const list = JSON.parse(await this.adapter.read(this.indexPath));
+      return Array.isArray(list) ? list.sort((a, b) => (b.updated || 0) - (a.updated || 0)) : [];
+    } catch (e) {
+      console.warn("[vault-chat] chat list unreadable", e);
+      return [];
+    }
+  }
+  async writeList(list) {
+    await this.ensureDir();
+    await this.adapter.write(this.indexPath, JSON.stringify(list));
+  }
+  async load(id) {
+    return JSON.parse(await this.adapter.read(this.path(id)));
+  }
+  /** Save a chat and update the list; keeps at most `max` chats (oldest dropped). */
+  async save(chat, max = 200) {
+    await this.ensureDir();
+    chat.updated = Date.now();
+    await this.adapter.write(this.path(chat.id), JSON.stringify(chat));
+    let list = (await this.list()).filter((c) => c.id !== chat.id);
+    list.unshift({ id: chat.id, title: chat.title, created: chat.created, updated: chat.updated, turns: (chat.transcript || []).filter((m) => m.role === "user").length });
+    const limit = Math.max(1, Number(max) || 200);
+    for (const old of list.slice(limit)) await this.remove(old.id, { keepList: true });
+    list = list.slice(0, limit);
+    await this.writeList(list);
+  }
+  async rename(id, title) {
+    const chat = await this.load(id);
+    chat.title = String(title || "").trim() || chat.title;
+    await this.save(chat, Infinity);
+  }
+  async remove(id, { keepList = false } = {}) {
+    try {
+      if (await this.adapter.exists(this.path(id))) await this.adapter.remove(this.path(id));
+    } catch (_) {
+    }
+    if (!keepList) await this.writeList((await this.list()).filter((c) => c.id !== id));
+  }
+};
+__name(_ChatStore, "ChatStore");
+var ChatStore = _ChatStore;
+
+// src/mentions.js
+function mentionAt(text, caret) {
+  const before = String(text || "").slice(0, caret);
+  const m = /(^|[^\p{L}\p{N}_])@(\[\[[^\]\n]*|[^\s@[\]]*)$/u.exec(before);
+  if (!m) return null;
+  const start = before.length - m[2].length - 1;
+  return { start, query: m[2].replace(/^\[\[/, "") };
+}
+__name(mentionAt, "mentionAt");
+function parseMentions(text) {
+  const notes = [];
+  const folders = [];
+  const t = String(text || "");
+  for (const m of t.matchAll(/@\[\[([^\]|#\n]+)(?:#[^\]|\n]*)?(?:\|[^\]\n]*)?\]\]/g)) if (!notes.includes(m[1].trim())) notes.push(m[1].trim());
+  for (const m of t.matchAll(/(^|[^\p{L}\p{N}_[])@((?:[^\s@[\]/]+\/)+)(?=\s|$|[.,;:!?)])/gu)) {
+    const f = m[2].replace(/\/+$/, "");
+    if (f && !folders.includes(f)) folders.push(f);
+  }
+  return { notes, folders };
+}
+__name(parseMentions, "parseMentions");
+function rankMentionItems(items, query, max = 8) {
+  const q = String(query || "").toLowerCase().trim();
+  if (!q) return items.slice(0, max);
+  const scored = [];
+  for (const it of items) {
+    const name = it.label.toLowerCase();
+    const path = it.path.toLowerCase();
+    let s = -1;
+    if (name === q) s = 0;
+    else if (name.startsWith(q)) s = 1;
+    else if (name.split(/[\s_\-./]+/).some((w) => w.startsWith(q))) s = 2;
+    else if (name.includes(q)) s = 3;
+    else if (path.includes(q)) s = 4;
+    if (s >= 0) scored.push({ it, s, len: path.length });
+  }
+  scored.sort((a, b) => a.s - b.s || a.len - b.len);
+  return scored.slice(0, max).map((x) => x.it);
+}
+__name(rankMentionItems, "rankMentionItems");
+function mentionText(item) {
+  return item.kind === "folder" ? `@${item.path.replace(/\/+$/, "")}/ ` : `@[[${item.link || item.label}]] `;
+}
+__name(mentionText, "mentionText");
+
 // src/chat-view.js
-var _ChatView = class _ChatView extends import_obsidian6.ItemView {
+var _ChatView = class _ChatView extends import_obsidian7.ItemView {
   constructor(leaf, plugin) {
     super(leaf);
     this.plugin = plugin;
@@ -4582,6 +4968,9 @@ var _ChatView = class _ChatView extends import_obsidian6.ItemView {
     this.tools = new VaultTools(plugin);
     this.attachments = [];
     this.objectUrls = [];
+    this.chatId = null;
+    this.chatCreated = null;
+    this.transcript = [];
   }
   getViewType() {
     return VIEW_TYPE;
@@ -4599,9 +4988,23 @@ var _ChatView = class _ChatView extends import_obsidian6.ItemView {
     const header = root.createDiv({ cls: "vco-header" });
     this.statsEl = header.createDiv({ cls: "vco-stats" });
     const btns = header.createDiv({ cls: "vco-header-buttons" });
+    const histBtn = btns.createEl("button", { cls: "clickable-icon vco-icon-btn", attr: { "aria-label": "Chat history" } });
+    try {
+      (0, import_obsidian7.setIcon)(histBtn, "history");
+    } catch (_) {
+      histBtn.setText("History");
+    }
+    histBtn.onclick = () => new ChatHistoryModal(this.app, this.plugin, this).open();
+    const exportBtn = btns.createEl("button", { cls: "clickable-icon vco-icon-btn", attr: { "aria-label": "Save chat as note" } });
+    try {
+      (0, import_obsidian7.setIcon)(exportBtn, "file-down");
+    } catch (_) {
+      exportBtn.setText("Export");
+    }
+    exportBtn.onclick = () => this.exportChat();
     const newBtn = btns.createEl("button", { cls: "clickable-icon vco-icon-btn", attr: { "aria-label": "New chat" } });
     try {
-      (0, import_obsidian6.setIcon)(newBtn, "message-square-plus");
+      (0, import_obsidian7.setIcon)(newBtn, "message-square-plus");
     } catch (_) {
       newBtn.setText("New chat");
     }
@@ -4682,7 +5085,7 @@ var _ChatView = class _ChatView extends import_obsidian6.ItemView {
     };
     const attachBtn = inputRow.createEl("button", { cls: "clickable-icon vco-attach", attr: { "aria-label": "Attach image" } });
     try {
-      (0, import_obsidian6.setIcon)(attachBtn, "image-plus");
+      (0, import_obsidian7.setIcon)(attachBtn, "image-plus");
     } catch (_) {
       attachBtn.setText("+");
     }
@@ -4715,7 +5118,7 @@ var _ChatView = class _ChatView extends import_obsidian6.ItemView {
       const text = e.dataTransfer && e.dataTransfer.getData("text/plain");
       const m = text && /!?\[\[([^\]|#]+)/.exec(text);
       const target = m && this.app.metadataCache.getFirstLinkpathDest(m[1], "");
-      if (target instanceof import_obsidian6.TFile && isImageExt(target.extension)) {
+      if (target instanceof import_obsidian7.TFile && isImageExt(target.extension)) {
         e.preventDefault();
         const buf = await this.app.vault.readBinary(target);
         const ext = target.extension.toLowerCase();
@@ -4724,7 +5127,11 @@ var _ChatView = class _ChatView extends import_obsidian6.ItemView {
     });
     this.sendBtn = inputRow.createEl("button", { cls: "mod-cta vco-send", text: "Send" });
     this.sendBtn.onclick = () => this.abort ? this.stop() : this.send();
+    this.mentionEl = footer.createDiv({ cls: "vco-mentions vco-hidden" });
+    this.inputEl.addEventListener("input", () => this.updateMentions());
+    this.inputEl.addEventListener("blur", () => window.setTimeout(() => this.closeMentions(), 150));
     this.inputEl.addEventListener("keydown", (e) => {
+      if (this.mention && this.mentionKey(e)) return;
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
         e.preventDefault();
         if (!this.abort) this.send();
@@ -4773,16 +5180,16 @@ var _ChatView = class _ChatView extends import_obsidian6.ItemView {
   addAttachment(blob, name) {
     if (!blob) return;
     if (!IMAGE_MIME[blob.type]) {
-      new import_obsidian6.Notice(`Vault chat: ${name} isn't a PNG, JPEG or WebP image.`);
+      new import_obsidian7.Notice(`Vault chat: ${name} isn't a PNG, JPEG or WebP image.`);
       return;
     }
     const maxMB = Number(this.plugin.settings.maxImageMB) || 10;
     if (blob.size > maxMB * 1e6) {
-      new import_obsidian6.Notice(`Vault chat: ${name} is larger than ${maxMB} MB.`);
+      new import_obsidian7.Notice(`Vault chat: ${name} is larger than ${maxMB} MB.`);
       return;
     }
     if (this.attachments.length >= Number(this.plugin.settings.maxChatImages)) {
-      new import_obsidian6.Notice(`Vault chat: at most ${this.plugin.settings.maxChatImages} images per message.`);
+      new import_obsidian7.Notice(`Vault chat: at most ${this.plugin.settings.maxChatImages} images per message.`);
       return;
     }
     const url = URL.createObjectURL(blob);
@@ -4842,7 +5249,7 @@ var _ChatView = class _ChatView extends import_obsidian6.ItemView {
       const row = e.createDiv({ cls: "vco-setup-actions" });
       const b = row.createEl("button", { cls: "mod-cta", text: "Open settings" });
       b.onclick = () => this.plugin.openSettings();
-      if (import_obsidian6.Platform && import_obsidian6.Platform.isDesktopApp) {
+      if (import_obsidian7.Platform && import_obsidian7.Platform.isDesktopApp) {
         this.plugin.refreshModels().then(() => {
           if (!canOfferOllamaSetup(this.plugin) || !row.isConnected) return;
           e.createEl("p", { cls: "vco-hint", text: "Don't have Ollama yet?" });
@@ -4863,7 +5270,204 @@ var _ChatView = class _ChatView extends import_obsidian6.ItemView {
     this.history = [];
     this.turnVecs = /* @__PURE__ */ new Map();
     this.summary = null;
+    this.chatId = null;
+    this.chatCreated = null;
+    this.transcript = [];
     this.showEmptyState();
+  }
+  /** Put text in the input (from the editor's selection actions) and optionally send it. */
+  askWith(text, { send = false } = {}) {
+    if (this.abort) send = false;
+    this.inputEl.value = text;
+    this.inputEl.focus();
+    this.inputEl.setSelectionRange(text.length, text.length);
+    if (send) this.send();
+  }
+  /* ------------------------------ @ mentions ------------------------------ */
+  /** Notes, canvases, PDFs, bases and folders that can be mentioned. */
+  mentionItems() {
+    const out = [];
+    for (const f of this.app.vault.getFiles()) {
+      const kind = fileKind(f);
+      if (!kind || kind === "image" || this.plugin.isExcluded(f.path)) continue;
+      out.push({ label: kind === "note" ? f.basename : f.name, path: f.path, kind, link: kind === "note" ? this.app.metadataCache.fileToLinktext(f, "") : f.path });
+    }
+    const root = this.app.vault.getRoot();
+    const walk = /* @__PURE__ */ __name((folder) => {
+      for (const c of folder.children || []) {
+        if (c.children) {
+          if (!this.plugin.isExcluded(c.path)) out.push({ label: c.name, path: c.path, kind: "folder" });
+          walk(c);
+        }
+      }
+    }, "walk");
+    walk(root);
+    return out;
+  }
+  updateMentions() {
+    const el = this.inputEl;
+    const at = mentionAt(el.value, el.selectionStart || 0);
+    if (!at) {
+      this.closeMentions();
+      return;
+    }
+    if (!this.mentionPool) this.mentionPool = this.mentionItems();
+    const items = rankMentionItems(this.mentionPool, at.query, 8);
+    if (!items.length) {
+      this.closeMentions();
+      return;
+    }
+    this.mention = { at, items, sel: 0 };
+    this.renderMentions();
+  }
+  renderMentions() {
+    const m = this.mention;
+    this.mentionEl.empty();
+    this.mentionEl.removeClass("vco-hidden");
+    m.items.forEach((it, i) => {
+      const row = this.mentionEl.createDiv({ cls: `vco-mention${i === m.sel ? " is-selected" : ""}` });
+      const icon = row.createSpan({ cls: "vco-mention-icon" });
+      try {
+        (0, import_obsidian7.setIcon)(icon, { folder: "folder", canvas: "layout-dashboard", pdf: "file-text", base: "table" }[it.kind] || "file");
+      } catch (_) {
+      }
+      row.createSpan({ cls: "vco-mention-label", text: it.label });
+      const dir = it.path.includes("/") ? it.path.slice(0, it.path.lastIndexOf("/")) : "";
+      if (dir && it.kind !== "folder") row.createSpan({ cls: "vco-mention-path", text: dir });
+      row.onmousedown = (e) => {
+        e.preventDefault();
+        this.pickMention(i);
+      };
+    });
+  }
+  /** Arrow keys, Enter/Tab and Escape while the list is open. Returns true when handled. */
+  mentionKey(e) {
+    const m = this.mention;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      m.sel = (m.sel + (e.key === "ArrowDown" ? 1 : m.items.length - 1)) % m.items.length;
+      this.renderMentions();
+      return true;
+    }
+    if ((e.key === "Enter" || e.key === "Tab") && !e.shiftKey) {
+      e.preventDefault();
+      this.pickMention(m.sel);
+      return true;
+    }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      this.closeMentions();
+      return true;
+    }
+    return false;
+  }
+  pickMention(i) {
+    const m = this.mention;
+    if (!m) return;
+    const el = this.inputEl;
+    const caret = el.selectionStart || 0;
+    const ins = mentionText(m.items[i]);
+    el.value = el.value.slice(0, m.at.start) + ins + el.value.slice(caret).replace(/^\]\]/, "");
+    const pos = m.at.start + ins.length;
+    el.setSelectionRange(pos, pos);
+    this.closeMentions();
+    el.focus();
+  }
+  closeMentions() {
+    this.mention = null;
+    this.mentionPool = null;
+    if (this.mentionEl) {
+      this.mentionEl.empty();
+      this.mentionEl.addClass("vco-hidden");
+    }
+  }
+  /* ------------------------------ saved chats ------------------------------ */
+  /** Remember one exchange (and save the chat when saving is on). */
+  async recordExchange(user, assistant) {
+    if (!this.chatId) {
+      this.chatId = newChatId();
+      this.chatCreated = Date.now();
+    }
+    if (user) this.transcript.push(user);
+    if (assistant) this.transcript.push(assistant);
+    await this.persistChat();
+  }
+  chatRecord() {
+    const first = this.transcript.find((m) => m.role === "user");
+    return {
+      id: this.chatId,
+      title: this.chatTitle || chatTitle(first ? first.text : ""),
+      created: this.chatCreated || Date.now(),
+      model: this.plugin.settings.chatModel,
+      history: this.history,
+      summary: this.summary || null,
+      transcript: this.transcript
+    };
+  }
+  async persistChat() {
+    const p = this.plugin;
+    if (p.settings.saveChats === false || !this.chatId) return;
+    try {
+      await p.chats.save(this.chatRecord(), Number(p.settings.maxSavedChats) || 200);
+    } catch (e) {
+      console.warn("[vault-chat] saving the chat failed", e);
+    }
+  }
+  /** Show a saved chat and continue it. */
+  async loadChat(id) {
+    const chat = await this.plugin.chats.load(id);
+    this.reset();
+    this.chatId = chat.id;
+    this.chatCreated = chat.created;
+    this.chatTitle = chat.title;
+    this.history = Array.isArray(chat.history) ? chat.history : [];
+    this.summary = chat.summary || null;
+    this.transcript = Array.isArray(chat.transcript) ? chat.transcript : [];
+    this.messagesEl.empty();
+    for (const m of this.transcript) await this.renderSaved(m);
+    if (!this.transcript.length) this.showEmptyState();
+    this.scrollDown(true);
+  }
+  async renderSaved(m) {
+    if (m.role === "note") {
+      this.messagesEl.createDiv({ cls: "vco-action vco-action-read vco-saved-note", text: m.text });
+      return;
+    }
+    const el = this.addMessage(m.role);
+    if (m.role === "user") {
+      el.body.setText(m.text);
+      if (m.images && m.images.length) el.wrap.createDiv({ cls: "vco-msg-images-note", text: `\u{1F5BC} ${m.images.join(", ")}` });
+      return;
+    }
+    if (m.actions && m.actions.length) {
+      const acts = el.body.createDiv({ cls: "vco-actions" });
+      for (const a of m.actions) this.renderAction(acts, { kind: a.kind, label: a.label, path: a.path });
+    }
+    const seg = el.body.createDiv({ cls: "vco-seg markdown-rendered" });
+    await this.renderAnswer(seg, m.text || "(no answer)");
+    const register = new SourceRegister();
+    for (const src of m.sources || []) register.items.push(Object.assign({ key: `${src.url || src.path}#${register.items.length}` }, src));
+    this.linkCitations(el.body, register);
+    const used = { register, cited: m.cited || [], guessed: m.guessed || [], read: m.read || [], changed: m.changed || [], notUsed: [], openWindow: m.openWindow || null };
+    used.count = used.cited.length + used.guessed.length + used.read.length + used.changed.length + (used.openWindow ? 1 : 0);
+    if (used.count) {
+      used.any = true;
+      this.renderSources(el.wrap, used);
+    }
+  }
+  /** Save the current chat as a note in the export folder and open it. */
+  async exportChat() {
+    if (!this.transcript.length) {
+      new import_obsidian7.Notice("Vault chat: nothing to save yet.");
+      return;
+    }
+    try {
+      const f = await this.plugin.exportChatNote(this.chatRecord());
+      new import_obsidian7.Notice(`Vault chat: saved ${f.path}`);
+      this.app.workspace.openLinkText(f.path, "", true);
+    } catch (e) {
+      new import_obsidian7.Notice(`Vault chat: couldn't save the chat: ${e.message}`);
+    }
   }
   stop() {
     if (this.abort) {
@@ -4922,8 +5526,8 @@ var _ChatView = class _ChatView extends import_obsidian6.ItemView {
   }
   async renderMarkdown(el, md) {
     el.empty();
-    if (import_obsidian6.MarkdownRenderer.render) await import_obsidian6.MarkdownRenderer.render(this.app, md, el, "", this);
-    else await import_obsidian6.MarkdownRenderer.renderMarkdown(md, el, "", this);
+    if (import_obsidian7.MarkdownRenderer.render) await import_obsidian7.MarkdownRenderer.render(this.app, md, el, "", this);
+    else await import_obsidian7.MarkdownRenderer.renderMarkdown(md, el, "", this);
   }
   /** Follow new content only while you're at the bottom; force when you send something. */
   scrollDown(force = false) {
@@ -4975,11 +5579,36 @@ var _ChatView = class _ChatView extends import_obsidian6.ItemView {
     let hits = Object.assign([], { meta: null });
     if (p.stats().files && (this.useVault || p.settings.includeActiveNote)) {
       const prev = this.history.filter((m) => m.role === "user").slice(-1).map((m) => parseInlineFilters(m.content).query);
-      const { query: asked, filters } = parseInlineFilters(question);
+      const { query: inlineQuery, filters: inlineFilters } = parseInlineFilters(question);
+      const { folders } = parseMentions(question);
+      const filters = folders.length && !(inlineFilters && inlineFilters.folder) ? Object.assign({}, inlineFilters, { folder: folders }) : inlineFilters;
+      const asked = inlineQuery.replace(/@\[\[([^\]|#]+)[^\]]*\]\]/g, "$1").replace(/(^|\s)@(?:[^\s@[\]/]+\/)+/g, "$1").trim() || inlineQuery;
       const q = prev.length && asked.length < 80 ? `${prev[0]}
 ${asked}` : asked;
       hits = await p.search(q, Number(p.settings.topK), { relevance, perNote: Number(p.settings.maxPerNote) || 0, filters });
       if (filters) parts.push(`(Vault excerpts are limited to: ${Object.entries(filters).map(([k, v]) => `${k} ${[].concat(v).join(", ")}`).join("; ")}.)`);
+    }
+    const pinned = /* @__PURE__ */ new Set();
+    for (const name of parseMentions(question).notes) {
+      const file = this.app.metadataCache.getFirstLinkpathDest(name, "") || this.app.vault.getAbstractFileByPath(name);
+      if (!(file instanceof import_obsidian7.TFile) || pinned.has(file.path)) {
+        if (!(file instanceof import_obsidian7.TFile)) parts.push(`(The user mentioned "${name}", but there is no such note.)`);
+        continue;
+      }
+      pinned.add(file.path);
+      let text = "";
+      try {
+        text = fileKind(file) === "note" ? stripFrontmatter(await this.app.vault.cachedRead(file)).body : await p.readAsText(file, { maxChars: 2e4 });
+      } catch (e) {
+        parts.push(`(Couldn't read ${file.path}: ${e.message})`);
+        continue;
+      }
+      const max = Math.max(1e3, Math.min(12e3, Math.floor(budget / 2)));
+      const cut = text.slice(0, max);
+      sources.push({ path: file.path, heading: "", kind: fileKind(file) || "note", text: cut, via: "pinned" });
+      parts.push(`[${sources.length}] ${file.path} (mentioned by the user, ${cut.length < text.length ? "beginning" : "whole note"})
+${cut}${cut.length < text.length ? "\n\u2026(truncated; use read_note for the rest)" : ""}`);
+      budget -= cut.length;
     }
     let activeRelevant = false;
     const win = p.settings.includeActiveNote ? this.getOpenWindow() : { file: null };
@@ -5032,7 +5661,7 @@ ${picked.map((n) => `- [${short.get(n.id)}] ${n.type === "group" ? "group " : ""
     }
     if (this.useVault) {
       const openPath = activeRelevant ? (this.app.workspace.getActiveFile() || {}).path : null;
-      for (const h of mergeAdjacentHits(hits.filter((x) => x.path !== openPath))) {
+      for (const h of mergeAdjacentHits(hits.filter((x) => x.path !== openPath && !pinned.has(x.path)))) {
         if (h.text.length > budget) continue;
         sources.push(h);
         const label = h.kind === "image" ? `${h.path} (image; description below)` : `${h.path}${h.heading ? " > " + h.heading : ""}`;
@@ -5073,6 +5702,7 @@ ${h.text}`);
     const finalParts = [];
     const actionLog = [];
     const changedFiles = /* @__PURE__ */ new Set();
+    const shownActions = [];
     let seg = null;
     let scheduled = false;
     let histQuestion = question;
@@ -5293,7 +5923,10 @@ ${imageContext})`;
             if (++failedInARow >= maxFailed) stopAfterRound = true;
           } else failedInARow = 0;
           pendingEl.remove();
-          if (action) this.renderAction(actionsEl, action);
+          if (action) {
+            this.renderAction(actionsEl, action);
+            shownActions.push({ kind: action.kind, label: action.label, path: action.path });
+          }
           if (action && action.kind === "edit") {
             actionLog.push(action.label);
             changedFiles.add(action.path || "");
@@ -5331,6 +5964,10 @@ ${result}`, images: toolImages });
 (Changes made: ${actionLog.join("; ")})`;
       this.history.push({ role: "assistant", content: histAnswer.trim() || "(no answer)" });
       this.updateSummary();
+      await this.recordExchange(
+        { role: "user", text: question, images: attached.length ? attached.map((x) => x.name) : void 0 },
+        { role: "assistant", text: finalText, sources: register.items.map(slimSource), cited: used.cited, guessed: used.guessed, read: used.read, changed: used.changed, openWindow: used.openWindow, actions: shownActions }
+      );
     } catch (e) {
       status.remove();
       if (e.name === "AbortError") {
@@ -5341,6 +5978,9 @@ ${result}`, images: toolImages });
           this.history.push({ role: "assistant", content: (finalParts.join("\n\n") || answer) + (actionLog.length ? `
 
 (Changes made: ${actionLog.join("; ")})` : "") });
+          await this.recordExchange({ role: "user", text: question }, { role: "assistant", text: `${finalParts.join("\n\n") || answer}
+
+*(stopped)*`, actions: shownActions });
         }
       } else {
         a.body.createDiv({ cls: "vco-error", text: `Error: ${e.message}` });
@@ -5540,11 +6180,11 @@ You: ${ans}`;
       start.onclick = () => {
         const edited = parseResearchPlan(ta.value, 8);
         if (!edited.length) {
-          new import_obsidian6.Notice("Vault chat: the plan has no sub-questions (one numbered line each).");
+          new import_obsidian7.Notice("Vault chat: the plan has no sub-questions (one numbered line each).");
           return;
         }
         if (!vaultCb.checked && !webCb.checked) {
-          new import_obsidian6.Notice("Vault chat: pick the vault, the web, or both.");
+          new import_obsidian7.Notice("Vault chat: pick the vault, the web, or both.");
           return;
         }
         box.remove();
@@ -5716,10 +6356,14 @@ ${notes}`, { think: false }, (piece) => {
       const src = register.get(Number(n));
       return src ? `(${src.path || src.url})` : m;
     }) });
+    await this.recordExchange(
+      { role: "user", text: question, research: true },
+      { role: "assistant", text: report, sources: register.items.map(slimSource), cited: used.cited, guessed: used.guessed, read: used.read, changed: [] }
+    );
     const bar = a.wrap.createDiv({ cls: "vco-msg-footer" });
     const save = bar.createEl("button", { cls: "clickable-icon vco-action-btn" });
     try {
-      (0, import_obsidian6.setIcon)(save.createSpan({ cls: "vco-action-btn-icon" }), "save");
+      (0, import_obsidian7.setIcon)(save.createSpan({ cls: "vco-action-btn-icon" }), "save");
     } catch (_) {
     }
     const saveText = save.createSpan({ cls: "vco-action-btn-text", text: "Save as note" });
@@ -5728,19 +6372,19 @@ ${notes}`, { think: false }, (piece) => {
       try {
         const f = await this.saveResearchNote(question, report, register);
         saveText.setText("Saved");
-        new import_obsidian6.Notice(`Vault chat: saved ${f.path}`);
+        new import_obsidian7.Notice(`Vault chat: saved ${f.path}`);
         this.app.workspace.openLinkText(f.path, "", true);
       } catch (e) {
         save.disabled = false;
-        new import_obsidian6.Notice(`Vault chat: couldn't save: ${e.message}`);
+        new import_obsidian7.Notice(`Vault chat: couldn't save: ${e.message}`);
       }
     };
   }
   async saveResearchNote(question, report, register) {
-    const folder = (0, import_obsidian6.normalizePath)(String(this.plugin.settings.researchFolder || "Research").trim() || "Research");
+    const folder = (0, import_obsidian7.normalizePath)(String(this.plugin.settings.researchFolder || "Research").trim() || "Research");
     const name = question.replace(/[\\/:*?"<>|#^[\]]/g, " ").replace(/\s+/g, " ").trim().slice(0, 80) || "Research";
-    let path = (0, import_obsidian6.normalizePath)(`${folder}/${name}.md`);
-    for (let i = 2; this.app.vault.getAbstractFileByPath(path); i++) path = (0, import_obsidian6.normalizePath)(`${folder}/${name} ${i}.md`);
+    let path = (0, import_obsidian7.normalizePath)(`${folder}/${name}.md`);
+    for (let i = 2; this.app.vault.getAbstractFileByPath(path); i++) path = (0, import_obsidian7.normalizePath)(`${folder}/${name} ${i}.md`);
     if (!this.app.vault.getAbstractFileByPath(folder)) await this.app.vault.createFolder(folder).catch(() => {
     });
     const cited = new Set(citedNumbers(report));
@@ -5847,7 +6491,7 @@ ${lines.join("\n") || "(none cited)"}
     const row = container.createDiv({ cls: `vco-action vco-action-${action.kind}` });
     const icon = row.createSpan({ cls: "vco-action-icon" });
     try {
-      (0, import_obsidian6.setIcon)(icon, icons[action.kind] || "dot");
+      (0, import_obsidian7.setIcon)(icon, icons[action.kind] || "dot");
     } catch (_) {
     }
     row.createSpan({ cls: "vco-action-label", text: action.label });
@@ -5859,7 +6503,7 @@ ${lines.join("\n") || "(none cited)"}
       const b = row.createEl("button", { cls: "clickable-icon vco-action-btn", attr: { "aria-label": label } });
       const i = b.createSpan({ cls: "vco-action-btn-icon" });
       try {
-        (0, import_obsidian6.setIcon)(i, icon2);
+        (0, import_obsidian7.setIcon)(i, icon2);
       } catch (_) {
       }
       b.createSpan({ cls: "vco-action-btn-text", text: label });
@@ -5879,9 +6523,10 @@ ${lines.join("\n") || "(none cited)"}
           undo.querySelector(".vco-action-btn-text").setText("Undone");
           this.history.push({ role: "user", content: `(I undid this change: ${action.label})` });
           this.history.push({ role: "assistant", content: "Understood, that change was reverted." });
+          if (this.chatId) await this.recordExchange({ role: "note", text: `Undone: ${action.label}` }, null);
         } catch (err) {
           undo.disabled = false;
-          new import_obsidian6.Notice(`Undo failed: ${err.message}`);
+          new import_obsidian7.Notice(`Undo failed: ${err.message}`);
         }
       };
     }
@@ -5923,9 +6568,9 @@ __name(_ChatView, "ChatView");
 var ChatView = _ChatView;
 
 // src/settings.js
-var import_obsidian7 = require("obsidian");
+var import_obsidian8 = require("obsidian");
 function textSetting(containerEl, p, name, desc, key, opts = {}) {
-  return new import_obsidian7.Setting(containerEl).setName(name).setDesc(desc).addText((t) => {
+  return new import_obsidian8.Setting(containerEl).setName(name).setDesc(desc).addText((t) => {
     t.setValue(String(p.settings[key])).onChange(async (v) => {
       p.settings[key] = opts.number ? Number(v) || DEFAULT_SETTINGS[key] : v.trim();
       await p.saveSettings();
@@ -5934,7 +6579,7 @@ function textSetting(containerEl, p, name, desc, key, opts = {}) {
   });
 }
 __name(textSetting, "textSetting");
-var _VaultChatSettingTab = class _VaultChatSettingTab extends import_obsidian7.PluginSettingTab {
+var _VaultChatSettingTab = class _VaultChatSettingTab extends import_obsidian8.PluginSettingTab {
   constructor(app, plugin) {
     super(app, plugin);
     this.plugin = plugin;
@@ -5987,7 +6632,7 @@ var _VaultChatSettingTab = class _VaultChatSettingTab extends import_obsidian7.P
       await p.saveSettings();
     }
     if (ok && !wasConfigured) {
-      new import_obsidian7.Notice("Vault chat is set up." + (s.autoIndex ? " Indexing your vault\u2026" : ""));
+      new import_obsidian8.Notice("Vault chat is set up." + (s.autoIndex ? " Indexing your vault\u2026" : ""));
       p.setStatus(p.statusLine());
       if (s.autoIndex) p.buildIndex({ full: false });
     }
@@ -6012,7 +6657,7 @@ var _VaultChatSettingTab = class _VaultChatSettingTab extends import_obsidian7.P
   modelDropdown(containerEl, { name, desc, key, filter, empty, optional = false, after }) {
     const p = this.plugin;
     const models = p.availableModels;
-    const setting = new import_obsidian7.Setting(containerEl).setName(name);
+    const setting = new import_obsidian8.Setting(containerEl).setName(name);
     if (!models) {
       setting.setDesc(this.refreshing ? "Loading models\u2026" : "Set up a provider above to choose a model.");
       setting.addDropdown((d2) => {
@@ -6043,7 +6688,7 @@ var _VaultChatSettingTab = class _VaultChatSettingTab extends import_obsidian7.P
         p.settings[key] = v;
         await p.saveSettings();
         if (key === "embedModel" && v && prevEmbed && prevEmbed !== v && p.stats().files) {
-          new import_obsidian7.Notice("Embedding model changed: the vault will be re-indexed.");
+          new import_obsidian8.Notice("Embedding model changed: the vault will be re-indexed.");
           if (p.isConfigured() && p.settings.autoIndex) p.buildIndex({ full: true });
         }
         await this.validateSetup();
@@ -6118,21 +6763,21 @@ var _VaultChatSettingTab = class _VaultChatSettingTab extends import_obsidian7.P
     if (!this.loadedOnce && !this.refreshing && p.providers().some((x) => x.usable)) {
       window.setTimeout(() => this.refreshAll({ silent: true }), 0);
     }
-    const ol = new import_obsidian7.Setting(containerEl).setName("Ollama URL");
+    const ol = new import_obsidian8.Setting(containerEl).setName("Ollama URL");
     this.field(ol, { value: s.ollamaUrl, placeholder: "http://127.0.0.1:11434", onSave: /* @__PURE__ */ __name(async (v) => {
       s.ollamaUrl = normalizeUrl(v);
       await p.saveSettings();
     }, "onSave") });
     this.statusDesc(ol, "ollama", "Local models. E.g. http://127.0.0.1:11434 for this computer or http://192.168.1.10:11434 for another machine. Leave empty if you don't use Ollama.");
     if (!this.refreshing && canOfferOllamaSetup(p)) {
-      new import_obsidian7.Setting(containerEl).setName("No Ollama on this computer?").setDesc(`Install Ollama with ${SETUP_CHAT_MODEL} and ${SETUP_EMBED_MODEL}, set everything up and test it, in one go. About 5 GB.`).addButton((b) => b.setButtonText("Install Ollama\u2026").setCta().onClick(() => new OllamaSetupModal(this.app, p).open()));
+      new import_obsidian8.Setting(containerEl).setName("No Ollama on this computer?").setDesc(`Install Ollama with ${SETUP_CHAT_MODEL} and ${SETUP_EMBED_MODEL}, set everything up and test it, in one go. About 5 GB.`).addButton((b) => b.setButtonText("Install Ollama\u2026").setCta().onClick(() => new OllamaSetupModal(this.app, p).open()));
     }
     containerEl.createEl("h4", { text: "Other model servers" });
     containerEl.createDiv({ cls: "setting-item-description vco-section-note", text: "Optional. Any server with an OpenAI-compatible API, such as LM Studio, llama.cpp, OpenVINO Model Server (for Intel NPUs/GPUs), vLLM or Jan, on this computer or another one. An API key is only needed if your server asks for one." });
     s.openaiEndpoints.forEach((ep, i) => {
       const box = containerEl.createDiv({ cls: "vco-endpoint" });
       const prov = p.getProvider(ep.id);
-      const head = new import_obsidian7.Setting(box).setName(ep.name || "Provider");
+      const head = new import_obsidian8.Setting(box).setName(ep.name || "Provider");
       head.addText((t) => t.setPlaceholder("Name").setValue(ep.name || "").onChange(async (v) => {
         ep.name = v.trim();
         await p.saveSettings();
@@ -6144,7 +6789,7 @@ var _VaultChatSettingTab = class _VaultChatSettingTab extends import_obsidian7.P
       }));
       const local = prov && prov.local;
       head.setDesc(local ? "On this computer or your local network." : "\u{1F310} Remote server: what the model needs is sent over the internet.");
-      this.field(new import_obsidian7.Setting(box).setName("Base URL"), {
+      this.field(new import_obsidian8.Setting(box).setName("Base URL"), {
         value: ep.baseUrl,
         placeholder: "https://\u2026/v1",
         onSave: /* @__PURE__ */ __name(async (v) => {
@@ -6152,13 +6797,13 @@ var _VaultChatSettingTab = class _VaultChatSettingTab extends import_obsidian7.P
           await p.saveSettings();
         }, "onSave")
       });
-      const key = new import_obsidian7.Setting(box).setName("API key");
+      const key = new import_obsidian8.Setting(box).setName("API key");
       this.field(key, { value: ep.apiKey, placeholder: "optional", password: true, onSave: /* @__PURE__ */ __name(async (v) => {
         ep.apiKey = v;
         await p.saveSettings();
       }, "onSave") });
       this.statusDesc(key, ep.id, "Optional. Only needed if the server asks for one.");
-      this.field(new import_obsidian7.Setting(box).setName("Extra model names").setDesc("Optional, comma separated. For servers that don't list their models."), {
+      this.field(new import_obsidian8.Setting(box).setName("Extra model names").setDesc("Optional, comma separated. For servers that don't list their models."), {
         value: ep.extraModels,
         placeholder: "model-a, model-b",
         onSave: /* @__PURE__ */ __name(async (v) => {
@@ -6168,7 +6813,7 @@ var _VaultChatSettingTab = class _VaultChatSettingTab extends import_obsidian7.P
       });
     });
     let preset = 0;
-    new import_obsidian7.Setting(containerEl).setName("Add a server").addDropdown((d) => {
+    new import_obsidian8.Setting(containerEl).setName("Add a server").addDropdown((d) => {
       OPENAI_PRESETS.forEach((pr, i) => d.addOption(String(i), pr.name));
       d.setValue("0").onChange((v) => {
         preset = Number(v);
@@ -6179,7 +6824,7 @@ var _VaultChatSettingTab = class _VaultChatSettingTab extends import_obsidian7.P
       await p.saveSettings();
       this.display();
     }));
-    new import_obsidian7.Setting(containerEl).setName("Reload models").setDesc("Load the model lists again, e.g. after installing a model. Any API keys are stored unencrypted in .obsidian/plugins/vault-chat-ollama/data.json.").addButton((b) => b.setButtonText(this.refreshing ? "Loading\u2026" : "Reload").setCta().setDisabled(!!this.refreshing).onClick(() => this.refreshAll()));
+    new import_obsidian8.Setting(containerEl).setName("Reload models").setDesc("Load the model lists again, e.g. after installing a model. Any API keys are stored unencrypted in .obsidian/plugins/vault-chat-ollama/data.json.").addButton((b) => b.setButtonText(this.refreshing ? "Loading\u2026" : "Reload").setCta().setDisabled(!!this.refreshing).onClick(() => this.refreshAll()));
   }
   renderModelsSection(containerEl) {
     const p = this.plugin;
@@ -6198,7 +6843,7 @@ var _VaultChatSettingTab = class _VaultChatSettingTab extends import_obsidian7.P
       empty: p.settings.allowCloudEmbeddings ? 'No embedding models available. Run "ollama pull nomic-embed-text", then Reload.' : 'No local embedding models available. Run "ollama pull nomic-embed-text" and Reload.',
       filter: /* @__PURE__ */ __name((m) => this.filters.embed(m), "filter")
     });
-    new import_obsidian7.Setting(containerEl).setName("Allow remote embedding models").setDesc("Off by default. Only matters if you added a server outside your own network. When on, its embedding models are offered too, and indexing sends the text of every note, canvas and PDF in the vault to it.").addToggle((t) => t.setValue(p.settings.allowCloudEmbeddings).onChange(async (v) => {
+    new import_obsidian8.Setting(containerEl).setName("Allow remote embedding models").setDesc("Off by default. Only matters if you added a server outside your own network. When on, its embedding models are offered too, and indexing sends the text of every note, canvas and PDF in the vault to it.").addToggle((t) => t.setValue(p.settings.allowCloudEmbeddings).onChange(async (v) => {
       p.settings.allowCloudEmbeddings = v;
       await p.saveSettings();
       await this.validateSetup();
@@ -6220,9 +6865,9 @@ var _VaultChatSettingTab = class _VaultChatSettingTab extends import_obsidian7.P
       }, "after")
     });
     const cloudVision = p.settings.visionModel && p.isCloudRef(p.settings.visionModel);
-    new import_obsidian7.Setting(containerEl).setName("Index images").setDesc("Describe every image in the vault (PNG, JPEG, WebP) with the vision model so images can be found by searching. Slow the first time \u2014 a few seconds per image. Descriptions are cached and only redone when an image changes." + (cloudVision ? " \u{1F310} Your vision model runs on a remote server: every image would be uploaded to it." : "")).addToggle((t) => t.setValue(p.settings.indexImages).onChange(async (v) => {
+    new import_obsidian8.Setting(containerEl).setName("Index images").setDesc("Describe every image in the vault (PNG, JPEG, WebP) with the vision model so images can be found by searching. Slow the first time \u2014 a few seconds per image. Descriptions are cached and only redone when an image changes." + (cloudVision ? " \u{1F310} Your vision model runs on a remote server: every image would be uploaded to it." : "")).addToggle((t) => t.setValue(p.settings.indexImages).onChange(async (v) => {
       if (v && !p.settings.visionModel) {
-        new import_obsidian7.Notice("Choose a vision model first.");
+        new import_obsidian8.Notice("Choose a vision model first.");
         t.setValue(false);
         return;
       }
@@ -6234,9 +6879,9 @@ var _VaultChatSettingTab = class _VaultChatSettingTab extends import_obsidian7.P
     textSetting(containerEl, p, "Max image size (MB)", "Larger images are skipped.", "maxImageMB", { number: true });
     textSetting(containerEl, p, "Max images per message", "Attached images plus images from the open window.", "maxChatImages", { number: true });
     const n = Object.keys(p.index.imageDescs || {}).length;
-    new import_obsidian7.Setting(containerEl).setName("Image descriptions").setDesc(`${n} cached. Clear them to describe all images again, e.g. after switching to a better vision model.`).addButton((b) => b.setButtonText("Clear").setDisabled(!n).onClick(async () => {
+    new import_obsidian8.Setting(containerEl).setName("Image descriptions").setDesc(`${n} cached. Clear them to describe all images again, e.g. after switching to a better vision model.`).addButton((b) => b.setButtonText("Clear").setDisabled(!n).onClick(async () => {
       await p.clearImageDescriptions();
-      new import_obsidian7.Notice("Vault chat: image descriptions cleared.");
+      new import_obsidian8.Notice("Vault chat: image descriptions cleared.");
       if (p.isConfigured() && p.imagesEnabled()) p.buildIndex({ full: false });
       this.display();
     }));
@@ -6245,7 +6890,7 @@ var _VaultChatSettingTab = class _VaultChatSettingTab extends import_obsidian7.P
     const { containerEl } = this;
     const p = this.plugin;
     containerEl.empty();
-    const text = /* @__PURE__ */ __name((name, desc, key, opts = {}) => new import_obsidian7.Setting(containerEl).setName(name).setDesc(desc).addText((t) => {
+    const text = /* @__PURE__ */ __name((name, desc, key, opts = {}) => new import_obsidian8.Setting(containerEl).setName(name).setDesc(desc).addText((t) => {
       t.setValue(String(p.settings[key])).onChange(async (v) => {
         p.settings[key] = opts.number ? Number(v) || DEFAULT_SETTINGS[key] : v.trim();
         await p.saveSettings();
@@ -6260,23 +6905,23 @@ var _VaultChatSettingTab = class _VaultChatSettingTab extends import_obsidian7.P
     text("Context window (num_ctx)", "Ollama only: tokens the model may use per request. 16384 leaves room for the tools; larger needs more RAM/VRAM.", "numCtx", { number: true });
     text("Keep model loaded (minutes)", "Ollama only. While the model stays loaded, the instructions and tools at the start of the prompt are reused from its cache instead of being processed again for every message. -1 = always.", "keepAliveMinutes", { number: true });
     containerEl.createEl("h3", { text: "Retrieval" });
-    new import_obsidian7.Setting(containerEl).setName("Only relevant excerpts").setDesc("Send only excerpts that clearly match the question, instead of always the top matches. The open window (and its images) is only sent when the question is about it. Strict sends the least.").addDropdown((d) => d.addOption("strict", "Strict").addOption("balanced", "Balanced").addOption("off", "Off (always the top matches)").setValue(p.settings.relevance || "balanced").onChange(async (v) => {
+    new import_obsidian8.Setting(containerEl).setName("Only relevant excerpts").setDesc("Send only excerpts that clearly match the question, instead of always the top matches. The open window (and its images) is only sent when the question is about it. Strict sends the least.").addDropdown((d) => d.addOption("strict", "Strict").addOption("balanced", "Balanced").addOption("off", "Off (always the top matches)").setValue(p.settings.relevance || "balanced").onChange(async (v) => {
       p.settings.relevance = v;
       await p.saveSettings();
     }));
     text("Excerpts per question", "The most excerpts to send to the model.", "topK", { number: true });
-    new import_obsidian7.Setting(containerEl).setName("Keyword search").setDesc("Also find exact words: names, tags, codes, identifiers and acronyms that semantic search can miss. Keyword and semantic matches are combined into one ranking.").addToggle((t) => t.setValue(p.settings.keywordSearch !== false).onChange(async (v) => {
+    new import_obsidian8.Setting(containerEl).setName("Keyword search").setDesc("Also find exact words: names, tags, codes, identifiers and acronyms that semantic search can miss. Keyword and semantic matches are combined into one ranking.").addToggle((t) => t.setValue(p.settings.keywordSearch !== false).onChange(async (v) => {
       p.settings.keywordSearch = v;
       await p.saveSettings();
       this.display();
     }));
     if (p.settings.keywordSearch !== false) {
-      new import_obsidian7.Setting(containerEl).setName("Keyword weight").setDesc("How much keyword matches count against semantic ones. 1 = equal.").addSlider((sl) => sl.setLimits(0.25, 2, 0.25).setValue(Number(p.settings.keywordWeight ?? 1)).setDynamicTooltip().onChange(async (v) => {
+      new import_obsidian8.Setting(containerEl).setName("Keyword weight").setDesc("How much keyword matches count against semantic ones. 1 = equal.").addSlider((sl) => sl.setLimits(0.25, 2, 0.25).setValue(Number(p.settings.keywordWeight ?? 1)).setDynamicTooltip().onChange(async (v) => {
         p.settings.keywordWeight = v;
         await p.saveSettings();
       }));
     }
-    new import_obsidian7.Setting(containerEl).setName("Follow links").setDesc("Lift notes that link to, or are linked from, the best matches. 0 = off.").addSlider((sl) => sl.setLimits(0, 2, 0.25).setValue(Number(p.settings.linkBoost ?? 0.5)).setDynamicTooltip().onChange(async (v) => {
+    new import_obsidian8.Setting(containerEl).setName("Follow links").setDesc("Lift notes that link to, or are linked from, the best matches. 0 = off.").addSlider((sl) => sl.setLimits(0, 2, 0.25).setValue(Number(p.settings.linkBoost ?? 0.5)).setDynamicTooltip().onChange(async (v) => {
       p.settings.linkBoost = v;
       await p.saveSettings();
     }));
@@ -6292,20 +6937,20 @@ var _VaultChatSettingTab = class _VaultChatSettingTab extends import_obsidian7.P
     text("Excerpts per note", "The most excerpts from a single note, so one long note can't crowd out the rest.", "maxPerNote", { number: true });
     text("Max context characters", "Upper bound on vault text sent per question.", "maxContextChars", { number: true });
     text("Recent turns kept in full", "The last question/answer pairs sent word for word with each message.", "historyTurns", { number: true });
-    new import_obsidian7.Setting(containerEl).setName("Remember older turns").setDesc("Older exchanges are embedded with your embedding model; the ones related to a new message are sent with it, so the model can still refer to them without the whole conversation filling the context window.").addToggle((t) => t.setValue(p.settings.memoryRecall !== false).onChange(async (v) => {
+    new import_obsidian8.Setting(containerEl).setName("Remember older turns").setDesc("Older exchanges are embedded with your embedding model; the ones related to a new message are sent with it, so the model can still refer to them without the whole conversation filling the context window.").addToggle((t) => t.setValue(p.settings.memoryRecall !== false).onChange(async (v) => {
       p.settings.memoryRecall = v;
       await p.saveSettings();
     }));
     text("Older turns to bring back", "At most this many related earlier exchanges per message.", "memoryRecallTurns", { number: true });
-    new import_obsidian7.Setting(containerEl).setName("Running summary").setDesc("Also keep a short summary (up to 150 words) of everything older than the recent turns, so the model keeps the thread of a long conversation. Costs one small extra model call every few messages.").addToggle((t) => t.setValue(!!p.settings.memorySummary).onChange(async (v) => {
+    new import_obsidian8.Setting(containerEl).setName("Running summary").setDesc("Also keep a short summary (up to 150 words) of everything older than the recent turns, so the model keeps the thread of a long conversation. Costs one small extra model call every few messages.").addToggle((t) => t.setValue(!!p.settings.memorySummary).onChange(async (v) => {
       p.settings.memorySummary = v;
       await p.saveSettings();
     }));
-    new import_obsidian7.Setting(containerEl).setName("Include open window").setDesc("Also send what you're looking at: the open note, canvas, base, PDF or image, plus any text or canvas cards you've selected. Only sent when your message is about it (selecting something counts).").addToggle((t) => t.setValue(p.settings.includeActiveNote).onChange(async (v) => {
+    new import_obsidian8.Setting(containerEl).setName("Include open window").setDesc("Also send what you're looking at: the open note, canvas, base, PDF or image, plus any text or canvas cards you've selected. Only sent when your message is about it (selecting something counts).").addToggle((t) => t.setValue(p.settings.includeActiveNote).onChange(async (v) => {
       p.settings.includeActiveNote = v;
       await p.saveSettings();
     }));
-    new import_obsidian7.Setting(containerEl).setName("System prompt").setDesc("Instructions given to the chat model.").addTextArea((t) => {
+    new import_obsidian8.Setting(containerEl).setName("System prompt").setDesc("Instructions given to the chat model.").addTextArea((t) => {
       t.setValue(p.settings.systemPrompt).onChange(async (v) => {
         p.settings.systemPrompt = v;
         await p.saveSettings();
@@ -6318,7 +6963,7 @@ var _VaultChatSettingTab = class _VaultChatSettingTab extends import_obsidian7.P
       this.display();
     }));
     containerEl.createEl("h3", { text: "Editing" });
-    new import_obsidian7.Setting(containerEl).setName("Allow edits").setDesc("Let the model create, edit, append to and move notes using tools. Needs a tool-capable model (e.g. qwen3, llama3.1, mistral-nemo). Also toggleable in the chat panel.").addToggle((t) => t.setValue(p.settings.allowEdits).onChange(async (v) => {
+    new import_obsidian8.Setting(containerEl).setName("Allow edits").setDesc("Let the model create, edit, append to and move notes using tools. Needs a tool-capable model (e.g. qwen3, llama3.1, mistral-nemo). Also toggleable in the chat panel.").addToggle((t) => t.setValue(p.settings.allowEdits).onChange(async (v) => {
       p.settings.allowEdits = v;
       await p.saveSettings();
       for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE)) {
@@ -6329,13 +6974,13 @@ var _VaultChatSettingTab = class _VaultChatSettingTab extends import_obsidian7.P
         if (view.editCb) view.editCb.checked = v;
       }
     }));
-    new import_obsidian7.Setting(containerEl).setName("Ask before each edit").setDesc("Show a diff and wait for approval before any change is written. Strongly recommended.").addToggle((t) => t.setValue(p.settings.confirmEdits).onChange(async (v) => {
+    new import_obsidian8.Setting(containerEl).setName("Ask before each edit").setDesc("Show a diff and wait for approval before any change is written. Strongly recommended.").addToggle((t) => t.setValue(p.settings.confirmEdits).onChange(async (v) => {
       p.settings.confirmEdits = v;
       await p.saveSettings();
     }));
     text("Failed tool calls before stopping", "Stop when this many tool calls fail in a row. Successful tool calls are unlimited; press Stop to end a long run.", "maxFailedCalls", { number: true });
     containerEl.createEl("h3", { text: "Web search" });
-    new import_obsidian7.Setting(containerEl).setName("Let the model search the web").setDesc("Adds web_search and read_web_page. Also toggleable in the chat panel. Search terms go to the service below; pages are fetched directly. Pages on your own computer or network are never read.").addToggle((t) => t.setValue(p.settings.webSearch !== false).onChange(async (v) => {
+    new import_obsidian8.Setting(containerEl).setName("Let the model search the web").setDesc("Adds web_search and read_web_page. Also toggleable in the chat panel. Search terms go to the service below; pages are fetched directly. Pages on your own computer or network are never read.").addToggle((t) => t.setValue(p.settings.webSearch !== false).onChange(async (v) => {
       p.settings.webSearch = v;
       await p.saveSettings();
       for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE)) {
@@ -6346,7 +6991,7 @@ var _VaultChatSettingTab = class _VaultChatSettingTab extends import_obsidian7.P
         if (view.webCb) view.webCb.checked = v;
       }
     }));
-    new import_obsidian7.Setting(containerEl).setName("Search service").setDesc("DuckDuckGo (default): no setup; it may block automated searches now and then. My own SearXNG: a search engine you host yourself, for example in Docker. Public SearXNG: the fastest public instance on searx.space with A+ TLS, A+ CSP and unmodified HTML, tested from this computer; results vary by instance, and it falls back to DuckDuckGo if none answers.").addDropdown((d) => d.addOption("duckduckgo", "DuckDuckGo").addOption("searxng", "My own SearXNG").addOption("searxng-public", "Public SearXNG (picked automatically)").setValue(p.settings.webProvider || "duckduckgo").onChange(async (v) => {
+    new import_obsidian8.Setting(containerEl).setName("Search service").setDesc("DuckDuckGo (default): no setup; it may block automated searches now and then. My own SearXNG: a search engine you host yourself, for example in Docker. Public SearXNG: the fastest public instance on searx.space with A+ TLS, A+ CSP and unmodified HTML, tested from this computer; results vary by instance, and it falls back to DuckDuckGo if none answers.").addDropdown((d) => d.addOption("duckduckgo", "DuckDuckGo").addOption("searxng", "My own SearXNG").addOption("searxng-public", "Public SearXNG (picked automatically)").setValue(p.settings.webProvider || "duckduckgo").onChange(async (v) => {
       p.settings.webProvider = v;
       p.settings.webProviderChosen = true;
       await p.saveSettings();
@@ -6358,25 +7003,32 @@ var _VaultChatSettingTab = class _VaultChatSettingTab extends import_obsidian7.P
       const cur = st2 && st2.ranked && st2.ranked[0];
       const desc = cur ? `Using ${cur} (${st2.ms && st2.ms[cur] ? `${(st2.ms[cur] / 1e3).toFixed(1)} s test search, ` : ""}picked ${new Date(st2.at).toLocaleString()}). ${st2.ranked.length - 1} backup${st2.ranked.length === 2 ? "" : "s"}. Re-picked every 24 hours, or sooner when it stops answering. The instance's operator can see your search terms.` : "Not picked yet: happens at the first web search. The instance's operator can see your search terms.";
       const report = st2 && st2.report ? ` Last test: ${st2.report}` : "";
-      const row = new import_obsidian7.Setting(containerEl).setName("Public instance").setDesc(desc + report);
+      const row = new import_obsidian8.Setting(containerEl).setName("Public instance").setDesc(desc + report);
       row.addButton((b) => b.setButtonText("Pick again now").onClick(async () => {
         b.setDisabled(true);
         b.setButtonText("Testing instances\u2026");
         try {
           await p.pickPublicSearx();
-          new import_obsidian7.Notice(`Vault chat: using ${p.settings.searxPublic.ranked[0]}`);
+          new import_obsidian8.Notice(`Vault chat: using ${p.settings.searxPublic.ranked[0]}`);
         } catch (e) {
-          new import_obsidian7.Notice(`Vault chat: ${e.message}`, 1e4);
+          new import_obsidian8.Notice(`Vault chat: ${e.message}`, 1e4);
         }
         this.display();
       }));
     }
+    containerEl.createEl("h3", { text: "Chats" });
+    new import_obsidian8.Setting(containerEl).setName("Save chats").setDesc("Keep conversations so you can reopen and continue them (history button in the chat panel). Stored in the plugin folder, not in your notes.").addToggle((t) => t.setValue(p.settings.saveChats !== false).onChange(async (v) => {
+      p.settings.saveChats = v;
+      await p.saveSettings();
+    }));
+    text("Saved chats to keep", "The oldest are deleted beyond this number.", "maxSavedChats", { number: true });
+    text("Folder for chats saved as notes", '"Save chat as note" puts notes here.', "chatExportFolder");
     containerEl.createEl("h3", { text: "Research" });
     containerEl.createEl("p", { cls: "setting-item-description vco-section-note", text: 'Tick "Research" in the chat panel for a planned, multi-step answer: the model proposes sub-questions, you edit them, then each is searched in your vault and on the web, every source is read in its own small model call, and the model writes a cited report you can save as a note. Works with small models and without tool support.' });
     text("Sub-questions in a plan", "At most this many (2\u20138). More means a more thorough report and a longer run.", "researchQuestions", { number: true });
     text("Web pages per sub-question", "Pages read for each sub-question (1\u20136). Each one is a model call.", "researchWebPages", { number: true });
     text("Vault excerpts per sub-question", "Read together in one model call (1\u201310).", "researchVaultHits", { number: true });
-    new import_obsidian7.Setting(containerEl).setName("Thinking before the report").setDesc("Only when the chat panel's Thinking toggle is on. Short: the model thinks for a moment (about 450 tokens), then writes the report with what it reasoned so far. Full: as long as it wants, which can take many minutes on small models.").addDropdown((d) => d.addOption("short", "Short (default)").addOption("off", "Off").addOption("full", "Full").setValue(p.settings.researchReportThinking || "short").onChange(async (v) => {
+    new import_obsidian8.Setting(containerEl).setName("Thinking before the report").setDesc("Only when the chat panel's Thinking toggle is on. Short: the model thinks for a moment (about 450 tokens), then writes the report with what it reasoned so far. Full: as long as it wants, which can take many minutes on small models.").addDropdown((d) => d.addOption("short", "Short (default)").addOption("off", "Off").addOption("full", "Full").setValue(p.settings.researchReportThinking || "short").onChange(async (v) => {
       p.settings.researchReportThinking = v;
       await p.saveSettings();
     }));
@@ -6389,7 +7041,7 @@ var _VaultChatSettingTab = class _VaultChatSettingTab extends import_obsidian7.P
       bases: ["Tools for bases", "Create and edit bases (.base views of your notes)."]
     };
     for (const [g, [name, desc]] of Object.entries(groupInfo)) {
-      new import_obsidian7.Setting(containerEl).setName(name).setDesc(desc + " Turning tools off makes the instructions shorter, which helps small models.").addToggle((t) => t.setValue(p.settings.toolGroups[g] !== false).onChange(async (v) => {
+      new import_obsidian8.Setting(containerEl).setName(name).setDesc(desc + " Turning tools off makes the instructions shorter, which helps small models.").addToggle((t) => t.setValue(p.settings.toolGroups[g] !== false).onChange(async (v) => {
         p.settings.toolGroups[g] = v;
         await p.saveSettings();
         this.display();
@@ -6400,62 +7052,64 @@ var _VaultChatSettingTab = class _VaultChatSettingTab extends import_obsidian7.P
     const nativeChars = JSON.stringify(defsOn).length + toolReference(defsOn, { native: true }).length;
     const textChars = toolReference(defsOn, { native: false }).length;
     const toolTokens = Math.round((p.settings.toolMode === "text" ? textChars : nativeChars) / 3.5);
-    new import_obsidian7.Setting(containerEl).setName("Tool format").setDesc(`How the tools are given to the model. Functions: uses the model's built-in tool calling (about ${Math.round(nativeChars / 3.5).toLocaleString()} tokens; models without tool calling get the list automatically). Compact list: a short written list and the model replies with JSON (about ${Math.round(textChars / 3.5).toLocaleString()} tokens, works with any model, but some models call tools less reliably this way).`).addDropdown((d) => d.addOption("functions", "Functions").addOption("text", "Compact list").setValue(p.settings.toolMode === "text" ? "text" : "functions").onChange(async (v) => {
+    new import_obsidian8.Setting(containerEl).setName("Tool format").setDesc(`How the tools are given to the model. Functions: uses the model's built-in tool calling (about ${Math.round(nativeChars / 3.5).toLocaleString()} tokens; models without tool calling get the list automatically). Compact list: a short written list and the model replies with JSON (about ${Math.round(textChars / 3.5).toLocaleString()} tokens, works with any model, but some models call tools less reliably this way).`).addDropdown((d) => d.addOption("functions", "Functions").addOption("text", "Compact list").setValue(p.settings.toolMode === "text" ? "text" : "functions").onChange(async (v) => {
       p.settings.toolMode = v;
       await p.saveSettings();
       this.display();
     }));
     const ctx = Number(p.settings.numCtx) || 16384;
     const share = Math.round(toolTokens / ctx * 100);
-    const toolList = new import_obsidian7.Setting(containerEl).setName("Tool list").setDesc(`Every function the model can call, with its exact parameters. This list is part of the model's instructions on every message. The ${defsOn.length} enabled tools take about ${toolTokens.toLocaleString()} tokens, ${share}% of the ${ctx.toLocaleString()}-token context window (Ollama).` + (share > 30 ? ` That leaves little room for your notes: raise "Context window" (16384 or more) or turn off tool groups you don't need.` : "")).addButton((b) => b.setButtonText("Show").onClick(() => new ToolListModal(this.app, p).open()));
+    const toolList = new import_obsidian8.Setting(containerEl).setName("Tool list").setDesc(`Every function the model can call, with its exact parameters. This list is part of the model's instructions on every message. The ${defsOn.length} enabled tools take about ${toolTokens.toLocaleString()} tokens, ${share}% of the ${ctx.toLocaleString()}-token context window (Ollama).` + (share > 30 ? ` That leaves little room for your notes: raise "Context window" (16384 or more) or turn off tool groups you don't need.` : "")).addButton((b) => b.setButtonText("Show").onClick(() => new ToolListModal(this.app, p).open()));
     if (share > 30) toolList.descEl.addClass("vco-warn-text");
     containerEl.createEl("h3", { text: "Indexing" });
     const rerun = /* @__PURE__ */ __name(() => {
       if (p.isConfigured()) p.buildIndex({ full: false });
     }, "rerun");
-    new import_obsidian7.Setting(containerEl).setName("Index canvases").setDesc("Include .canvas files: text cards, group names, note cards and connections.").addToggle((t) => t.setValue(p.settings.indexCanvases).onChange(async (v) => {
+    new import_obsidian8.Setting(containerEl).setName("Index canvases").setDesc("Include .canvas files: text cards, group names, note cards and connections.").addToggle((t) => t.setValue(p.settings.indexCanvases).onChange(async (v) => {
       p.settings.indexCanvases = v;
       await p.saveSettings();
       rerun();
     }));
     const st = p.stats();
-    new import_obsidian7.Setting(containerEl).setName("Index PDFs").setDesc("Include the text of PDF files. Images inside PDFs are ignored, so scanned PDFs (no text layer) are skipped." + (st.scannedPdfs ? ` Skipped so far: ${st.scannedPdfs} PDF${st.scannedPdfs > 1 ? "s" : ""} with no text (scanned) or that couldn't be opened.` : "")).addToggle((t) => t.setValue(p.settings.indexPdfs).onChange(async (v) => {
+    new import_obsidian8.Setting(containerEl).setName("Index PDFs").setDesc("Include the text of PDF files. Images inside PDFs are ignored, so scanned PDFs (no text layer) are skipped." + (st.scannedPdfs ? ` Skipped so far: ${st.scannedPdfs} PDF${st.scannedPdfs > 1 ? "s" : ""} with no text (scanned) or that couldn't be opened.` : "")).addToggle((t) => t.setValue(p.settings.indexPdfs).onChange(async (v) => {
       p.settings.indexPdfs = v;
       await p.saveSettings();
       rerun();
     }));
     text("Max PDF size (MB)", "Larger PDFs are skipped.", "maxPdfMB", { number: true });
-    new import_obsidian7.Setting(containerEl).setName("Quick first pass").setDesc("On a big first index (30+ new files), index names and properties first so search works within minutes, then the contents. Results that only have the name say so, and the model can still read the note.").addToggle((t) => t.setValue(p.settings.quickFirst !== false).onChange(async (v) => {
+    new import_obsidian8.Setting(containerEl).setName("Quick first pass").setDesc("On a big first index (30+ new files), index names and properties first so search works within minutes, then the contents. Results that only have the name say so, and the model can still read the note.").addToggle((t) => t.setValue(p.settings.quickFirst !== false).onChange(async (v) => {
       p.settings.quickFirst = v;
       await p.saveSettings();
     }));
     text("Parallel embedding requests", "How many batches are sent to the embedding model at once while indexing. 2\u20134 is usually fastest; with Ollama, also set OLLAMA_NUM_PARALLEL to the same number or higher.", "embedParallel", { number: true });
     text("Chunk size (characters)", "Changes apply to notes indexed afterwards; rebuild to apply everywhere.", "chunkSize", { number: true });
     text("Chunk overlap (characters)", "", "chunkOverlap", { number: true });
-    new import_obsidian7.Setting(containerEl).setName("Excluded folders").setDesc("One per line (or comma separated). Notes in these folders are not indexed.").addTextArea((t) => {
+    new import_obsidian8.Setting(containerEl).setName("Excluded folders").setDesc("One per line (or comma separated). Notes in these folders are not indexed.").addTextArea((t) => {
       t.setPlaceholder("Templates\nArchive/Old").setValue(p.settings.excludedFolders).onChange(async (v) => {
         p.settings.excludedFolders = v;
         await p.saveSettings();
       });
       t.inputEl.rows = 3;
     });
-    new import_obsidian7.Setting(containerEl).setName("Compact index").setDesc("Save vectors as 8-bit numbers: the saved index is about 4\xD7 smaller and loads faster, with practically the same search results. Applies the next time the index is saved.").addToggle((t) => t.setValue(p.settings.indexQuantize !== "f32").onChange(async (v) => {
+    new import_obsidian8.Setting(containerEl).setName("Compact index").setDesc("Save vectors as 8-bit numbers: the saved index is about 4\xD7 smaller and loads faster, with practically the same search results. Applies the next time the index is saved.").addToggle((t) => t.setValue(p.settings.indexQuantize !== "f32").onChange(async (v) => {
       p.settings.indexQuantize = v ? "int8" : "f32";
       await p.saveSettings();
     }));
-    new import_obsidian7.Setting(containerEl).setName("Keep index up to date automatically").setDesc("Index changes on startup and as you edit.").addToggle((t) => t.setValue(p.settings.autoIndex).onChange(async (v) => {
+    new import_obsidian8.Setting(containerEl).setName("Keep index up to date automatically").setDesc("Index changes on startup and as you edit.").addToggle((t) => t.setValue(p.settings.autoIndex).onChange(async (v) => {
       p.settings.autoIndex = v;
       await p.saveSettings();
     }));
     const s = p.stats();
-    new import_obsidian7.Setting(containerEl).setName("Index").setDesc(`${p.countsText(s)}, ${s.chunks} chunks (embedding model: ${p.index.embedModel || "none"}).`).addButton((b) => b.setButtonText("Update").onClick(() => p.buildIndex({ full: false }))).addButton((b) => b.setButtonText("Rebuild").setWarning().onClick(() => p.buildIndex({ full: true })));
+    new import_obsidian8.Setting(containerEl).setName("Index").setDesc(`${p.countsText(s)}, ${s.chunks} chunks (embedding model: ${p.index.embedModel || "none"}).`).addButton((b) => b.setButtonText("Update").onClick(() => p.buildIndex({ full: false }))).addButton((b) => b.setButtonText("Rebuild").setWarning().onClick(() => p.buildIndex({ full: true })));
   }
 };
 __name(_VaultChatSettingTab, "VaultChatSettingTab");
 var VaultChatSettingTab = _VaultChatSettingTab;
 
 // src/plugin.js
-var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian8.Plugin {
+var SELECTION_ACTIONS = { ask: "Ask about selection", explain: "Explain selection", summarize: "Summarize selection", related: "Find related notes", rewrite: "Rewrite selection\u2026" };
+var SELECTION_ICONS = { ask: "message-square", explain: "lightbulb", summarize: "list", related: "link", rewrite: "pencil" };
+var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian9.Plugin {
   async onload() {
     await this.loadSettings();
     this.index = { version: INDEX_VERSION, embedModel: this.settings.embedModel, files: {}, imageDescs: {} };
@@ -6463,16 +7117,35 @@ var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian8.Plugin {
     this.indexing = false;
     this.pendingPaths = /* @__PURE__ */ new Set();
     this.pendingTimer = null;
+    this.chats = new ChatStore(this);
     this.statusEl = this.addStatusBarItem();
     this.statusEl.addClass("vco-status");
     this.registerView(VIEW_TYPE, (leaf) => new ChatView(leaf, this));
     this.addRibbonIcon("message-square", "Open vault chat", () => this.activateView());
     this.addCommand({ id: "open-chat", name: "Open chat", callback: /* @__PURE__ */ __name(() => this.activateView(), "callback") });
-    if (import_obsidian8.Platform && import_obsidian8.Platform.isDesktopApp) this.addCommand({ id: "install-ollama", name: "Install Ollama and models", callback: /* @__PURE__ */ __name(() => new OllamaSetupModal(this.app, this).open(), "callback") });
+    if (import_obsidian9.Platform && import_obsidian9.Platform.isDesktopApp) this.addCommand({ id: "install-ollama", name: "Install Ollama and models", callback: /* @__PURE__ */ __name(() => new OllamaSetupModal(this.app, this).open(), "callback") });
     this.addCommand({ id: "update-index", name: "Update index (changed notes only)", callback: /* @__PURE__ */ __name(() => this.buildIndex({ full: false }), "callback") });
     this.addCommand({ id: "rebuild-index", name: "Rebuild index from scratch", callback: /* @__PURE__ */ __name(() => this.buildIndex({ full: true }), "callback") });
     this.addCommand({ id: "show-tools", name: "Show the tools the model can use", callback: /* @__PURE__ */ __name(() => new ToolListModal(this.app, this).open(), "callback") });
     this.addCommand({ id: "show-tool-log", name: "Show recent tool calls", callback: /* @__PURE__ */ __name(() => new ToolLogModal(this.app, this).open(), "callback") });
+    for (const [kind, name] of Object.entries(SELECTION_ACTIONS)) {
+      this.addCommand({
+        id: `selection-${kind}`,
+        name: `Selection: ${name}`,
+        editorCheckCallback: /* @__PURE__ */ __name((checking, editor, view) => {
+          if (!editor.getSelection().trim()) return false;
+          if (!checking) this.selectionAction(kind, editor, view);
+          return true;
+        }, "editorCheckCallback")
+      });
+    }
+    this.registerEvent(this.app.workspace.on("editor-menu", (menu, editor, view) => {
+      if (!editor.getSelection().trim()) return;
+      menu.addSeparator();
+      for (const [kind, name] of Object.entries(SELECTION_ACTIONS)) {
+        menu.addItem((item) => item.setTitle(`Vault chat: ${name}`).setIcon(SELECTION_ICONS[kind]).onClick(() => this.selectionAction(kind, editor, view)));
+      }
+    }));
     this.addSettingTab(new VaultChatSettingTab(this.app, this));
     this.app.workspace.onLayoutReady(async () => {
       await this.loadIndex();
@@ -6480,11 +7153,21 @@ var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian8.Plugin {
       if (this.getFlat().length) this.buildKeywordIndexInBackground();
       if (!this.isConfigured()) {
         this.setStatus("Vault chat: setup needed");
-        new import_obsidian8.Notice("Vault chat needs setup: connect to Ollama and choose your models in the plugin settings.", 1e4);
+        new import_obsidian9.Notice("Vault chat needs setup: connect to Ollama and choose your models in the plugin settings.", 1e4);
         return;
       }
       if (this.settings.autoIndex) this.buildIndex({ full: false, quiet: true });
     });
+  }
+  /** Write a chat as a Markdown note (in the chat export folder); returns the new file. */
+  async exportChatNote(chat) {
+    const folder = (0, import_obsidian9.normalizePath)(String(this.settings.chatExportFolder || "Vault Chat").trim() || "Vault Chat");
+    const name = String(chat.title || "Chat").replace(/[\\/:*?"<>|#^[\]]/g, " ").replace(/\s+/g, " ").trim().slice(0, 80) || "Chat";
+    if (!this.app.vault.getAbstractFileByPath(folder)) await this.app.vault.createFolder(folder).catch(() => {
+    });
+    let path = (0, import_obsidian9.normalizePath)(`${folder}/${name}.md`);
+    for (let i = 2; this.app.vault.getAbstractFileByPath(path); i++) path = (0, import_obsidian9.normalizePath)(`${folder}/${name} ${i}.md`);
+    return this.app.vault.create(path, chatToMarkdown(chat));
   }
   /* ------------------------------ setup ------------------------------ */
   isConfigured() {
@@ -6593,7 +7276,7 @@ var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian8.Plugin {
   /** Returns true if configured; otherwise tells the user and opens settings. */
   requireConfigured() {
     if (this.isConfigured()) return true;
-    new import_obsidian8.Notice(`Vault chat isn't set up yet: ${this.missingSetup().join(", ")}.`, 8e3);
+    new import_obsidian9.Notice(`Vault chat isn't set up yet: ${this.missingSetup().join(", ")}.`, 8e3);
     this.openSettings();
     return false;
   }
@@ -6606,7 +7289,7 @@ var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian8.Plugin {
       setting.open();
       setting.openTabById(this.manifest.id);
     } catch (_) {
-      new import_obsidian8.Notice("Open Settings \u2192 Vault Chat to finish setup.");
+      new import_obsidian9.Notice("Open Settings \u2192 Vault Chat to finish setup.");
     }
   }
   refreshViews() {
@@ -6677,11 +7360,12 @@ var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian8.Plugin {
     await this.saveData(this.settings);
   }
   get indexPath() {
-    return (0, import_obsidian8.normalizePath)(`${this.manifest.dir}/index.json`);
+    return (0, import_obsidian9.normalizePath)(`${this.manifest.dir}/index.json`);
   }
   get indexBinPath() {
-    return (0, import_obsidian8.normalizePath)(`${this.manifest.dir}/index.bin`);
+    return (0, import_obsidian9.normalizePath)(`${this.manifest.dir}/index.bin`);
   }
+  /** Open (or show) the chat panel; returns its ChatView. */
   async activateView() {
     const { workspace } = this.app;
     let leaf = workspace.getLeavesOfType(VIEW_TYPE)[0];
@@ -6689,7 +7373,35 @@ var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian8.Plugin {
       leaf = workspace.getRightLeaf(false);
       await leaf.setViewState({ type: VIEW_TYPE, active: true });
     }
-    workspace.revealLeaf(leaf);
+    await workspace.revealLeaf(leaf);
+    return (
+      /** @type {ChatView} */
+      leaf.view
+    );
+  }
+  /** Act on the text selected in an editor (editor menu and commands). */
+  async selectionAction(kind, editor, view) {
+    const sel = editor.getSelection().trim();
+    if (!sel || !this.requireConfigured()) return;
+    if (kind === "rewrite") {
+      new RewriteModal(this.app, this, editor, view && view.file).open();
+      return;
+    }
+    const chat = await this.activateView();
+    if (!chat || typeof chat.askWith !== "function") return;
+    const from = view && view.file ? ` (from ${view.file.basename})` : "";
+    const quote = (sel.length > 6e3 ? sel.slice(0, 6e3) + "\u2026" : sel).replace(/\n/g, "\n> ");
+    const lead = {
+      ask: `About this passage${from}:`,
+      explain: `Explain this passage${from}:`,
+      summarize: `Summarize this passage${from} in a few bullet points:`,
+      related: `Which notes in my vault are related to this passage${from}, and how? Cite them.`
+    }[kind];
+    chat.askWith(`${lead}
+
+> ${quote}
+
+`, { send: kind !== "ask" });
   }
   setStatus(text) {
     this.statusEl.setText(text);
@@ -6732,7 +7444,7 @@ var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian8.Plugin {
     return !!(this.settings.indexImages && this.settings.visionModel);
   }
   isIndexable(file) {
-    if (!(file instanceof import_obsidian8.TFile) || this.isExcluded(file.path)) return false;
+    if (!(file instanceof import_obsidian9.TFile) || this.isExcluded(file.path)) return false;
     const kind = fileKind(file);
     if (kind === "note") return true;
     if (kind === "canvas") return !!this.settings.indexCanvases;
@@ -6810,7 +7522,7 @@ var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian8.Plugin {
       if (raw.version === 1) await this.saveIndex();
     } catch (e) {
       console.error("[vault-chat] failed to load index", e);
-      new import_obsidian8.Notice("Vault chat: could not load the saved index, it will be rebuilt.");
+      new import_obsidian9.Notice("Vault chat: could not load the saved index, it will be rebuilt.");
     }
   }
   /**
@@ -6943,7 +7655,7 @@ var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian8.Plugin {
       if (out.length >= max) break;
       const link = String(e.link || "").split("#")[0].split("|")[0];
       const target = this.app.metadataCache.getFirstLinkpathDest(link, file.path);
-      if (!(target instanceof import_obsidian8.TFile) || !isImageExt(target.extension) || seen.has(target.path)) continue;
+      if (!(target instanceof import_obsidian9.TFile) || !isImageExt(target.extension) || seen.has(target.path)) continue;
       seen.add(target.path);
       try {
         out.push({ name: target.path, b64: await this.readImageB64(target), source: "note" });
@@ -6968,7 +7680,7 @@ var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian8.Plugin {
       if (only.size && !only.has(n.id)) continue;
       if (n.type !== "file" || !isImageExt(String(n.file || "").split(".").pop())) continue;
       const f = this.app.vault.getAbstractFileByPath(n.file);
-      if (!(f instanceof import_obsidian8.TFile)) continue;
+      if (!(f instanceof import_obsidian9.TFile)) continue;
       try {
         out.push({ name: f.path, b64: await this.readImageB64(f), source: "note" });
       } catch (_) {
@@ -7009,7 +7721,7 @@ var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian8.Plugin {
       return;
     }
     if (this.indexing) {
-      if (!quiet) new import_obsidian8.Notice("Vault chat: indexing already in progress.");
+      if (!quiet) new import_obsidian9.Notice("Vault chat: indexing already in progress.");
       return;
     }
     this.indexing = true;
@@ -7038,7 +7750,7 @@ var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian8.Plugin {
         await this.saveIndex();
         const s2 = this.stats();
         this.setStatus(this.statusLine());
-        if (!quiet) new import_obsidian8.Notice("Vault chat: index is up to date.");
+        if (!quiet) new import_obsidian9.Notice("Vault chat: index is up to date.");
         return;
       }
       await this.embed(["ping"]);
@@ -7046,7 +7758,7 @@ var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian8.Plugin {
       for (const f of todo) n[fileKind(f)]++;
       const todoImages = n.image;
       const what = this.countsText({ notes: n.note, canvases: n.canvas, pdfs: n.pdf, images: n.image });
-      if (!quiet || todo.length > 20 || todoImages) notice = new import_obsidian8.Notice(`Vault chat: indexing ${what}\u2026`, 0);
+      if (!quiet || todo.length > 20 || todoImages) notice = new import_obsidian9.Notice(`Vault chat: indexing ${what}\u2026`, 0);
       const fresh = todo.filter((f) => !this.index.files[f.path]);
       if (this.settings.quickFirst !== false && fresh.length >= 30) {
         if (notice) notice.setMessage(`Vault chat: quick index of ${fresh.length} names and properties\u2026`);
@@ -7057,7 +7769,7 @@ var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian8.Plugin {
         });
         await this.saveIndex();
         this.flat = null;
-        new import_obsidian8.Notice(`Vault chat: names and properties of ${fresh.length} files are searchable. Now indexing the contents in the background.`, 8e3);
+        new import_obsidian9.Notice(`Vault chat: names and properties of ${fresh.length} files are searchable. Now indexing the contents in the background.`, 8e3);
       }
       const started = Date.now();
       await this.indexFiles(todo, (done, total, frac) => {
@@ -7075,7 +7787,7 @@ var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian8.Plugin {
         notice.hide();
         notice = null;
       }
-      if (!quiet || todo.length > 20 || todoImages) new import_obsidian8.Notice(`Vault chat: indexed ${what} (${s.chunks} chunks total).`);
+      if (!quiet || todo.length > 20 || todoImages) new import_obsidian9.Notice(`Vault chat: indexed ${what} (${s.chunks} chunks total).`);
     } catch (e) {
       console.error("[vault-chat] indexing failed", e);
       try {
@@ -7084,7 +7796,7 @@ var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian8.Plugin {
       }
       if (notice) notice.hide();
       this.setStatus("Vault chat: index error");
-      new import_obsidian8.Notice(`Vault chat: indexing failed \u2014 ${e.message}
+      new import_obsidian9.Notice(`Vault chat: indexing failed \u2014 ${e.message}
 Is Ollama running and is "${this.settings.embedModel}" pulled?`, 1e4);
     } finally {
       this.flat = null;
@@ -7103,7 +7815,7 @@ Is Ollama running and is "${this.settings.embedModel}" pulled?`, 1e4);
     const fail = /* @__PURE__ */ __name((reason, msg, blocked = true) => Object.assign(new Error(msg || `${base}: ${reason}.`), { reason, blocked }), "fail");
     const get = /* @__PURE__ */ __name(async (u, headers) => {
       try {
-        return await withTimeout((0, import_obsidian8.requestUrl)({ url: u, headers, throw: false }), timeout, "timeout");
+        return await withTimeout((0, import_obsidian9.requestUrl)({ url: u, headers, throw: false }), timeout, "timeout");
       } catch (e) {
         if (e.timeout) throw fail("timeout", `${base} didn't answer in time.`);
         throw fail(`network error (${String(e.message || e).slice(0, 60)})`, `${base} couldn't be reached: ${e.message || e}`);
@@ -7156,7 +7868,7 @@ Is Ollama running and is "${this.settings.embedModel}" pulled?`, 1e4);
    * at the same time; the fastest that really returns results comes first.
    */
   async pickPublicSearx() {
-    const res = await withTimeout((0, import_obsidian8.requestUrl)({ url: SEARX_LIST_URL, headers: { "User-Agent": WEB_UA }, throw: false }), 2e4, "searx.space didn't answer in time.");
+    const res = await withTimeout((0, import_obsidian9.requestUrl)({ url: SEARX_LIST_URL, headers: { "User-Agent": WEB_UA }, throw: false }), 2e4, "searx.space didn't answer in time.");
     let data = null;
     if (res.status === 200) {
       try {
@@ -7440,12 +8152,12 @@ Is Ollama running and is "${this.settings.embedModel}" pulled?`, 1e4);
         skip(file);
         progress();
         if (e.fatal) {
-          new import_obsidian8.Notice(`Vault chat: image indexing stopped.
+          new import_obsidian9.Notice(`Vault chat: image indexing stopped.
 ${e.message}`, 15e3);
           break;
         }
         if (++failuresInARow >= 3) {
-          new import_obsidian8.Notice(`Vault chat: stopped describing images after 3 failures in a row.
+          new import_obsidian9.Notice(`Vault chat: stopped describing images after 3 failures in a row.
 ${lastError}`, 1e4);
           break;
         }
@@ -7607,13 +8319,13 @@ ${chunk.text === NAME_ONLY ? "" : chunk.text}`;
   /** What filters look at for one file: kind, modified time, tags and properties from Obsidian's cache. */
   fileInfo(path, kind) {
     const file = this.app.vault.getAbstractFileByPath(path);
-    const cache = file instanceof import_obsidian8.TFile ? this.app.metadataCache.getFileCache(file) : null;
+    const cache = file instanceof import_obsidian9.TFile ? this.app.metadataCache.getFileCache(file) : null;
     const fm = cache && cache.frontmatter || {};
     const tags = /* @__PURE__ */ new Set();
     for (const t of cache && cache.tags || []) tags.add(String(t.tag).replace(/^#/, "").toLowerCase());
     const fmTags = fm.tags || fm.tag;
     for (const t of Array.isArray(fmTags) ? fmTags : fmTags ? String(fmTags).split(/[,\s]+/) : []) if (t) tags.add(String(t).replace(/^#/, "").toLowerCase());
-    return { path, kind, mtime: file instanceof import_obsidian8.TFile ? file.stat.mtime : 0, tags: [...tags], frontmatter: fm };
+    return { path, kind, mtime: file instanceof import_obsidian9.TFile ? file.stat.mtime : 0, tags: [...tags], frontmatter: fm };
   }
   /** 1 for chunks whose file passes the filters, 0 for the rest; null when there are no filters. */
   filterMask(flat, filters) {

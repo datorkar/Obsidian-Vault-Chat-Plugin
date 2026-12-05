@@ -8,6 +8,9 @@ import { mimeFromB64, parseRef } from './providers.js';
 import { toolReference } from './tool-args.js';
 import { VaultTools } from './vault-tools.js';
 import { parseInlineFilters } from './search.js';
+import { chatTitle, chatToMarkdown, newChatId, slimSource } from './chats.js';
+import { mentionAt, mentionText, parseMentions, rankMentionItems } from './mentions.js';
+import { ChatHistoryModal } from './modals.js';
 
 /* ------------------------------ chat view ------------------------------ */
 
@@ -21,6 +24,9 @@ export class ChatView extends ItemView {
     this.tools = new VaultTools(plugin);
     this.attachments = []; // { name, blob, url }
     this.objectUrls = [];
+    this.chatId = null; // saved chat this conversation belongs to (set at its first answer)
+    this.chatCreated = null;
+    this.transcript = []; // what was shown, for saving: { role: 'user' | 'assistant' | 'note', … }
   }
 
   getViewType() { return VIEW_TYPE; }
@@ -35,6 +41,12 @@ export class ChatView extends ItemView {
     const header = root.createDiv({ cls: 'vco-header' });
     this.statsEl = header.createDiv({ cls: 'vco-stats' });
     const btns = header.createDiv({ cls: 'vco-header-buttons' });
+    const histBtn = btns.createEl('button', { cls: 'clickable-icon vco-icon-btn', attr: { 'aria-label': 'Chat history' } });
+    try { setIcon(histBtn, 'history'); } catch (_) { histBtn.setText('History'); }
+    histBtn.onclick = () => new ChatHistoryModal(this.app, this.plugin, this).open();
+    const exportBtn = btns.createEl('button', { cls: 'clickable-icon vco-icon-btn', attr: { 'aria-label': 'Save chat as note' } });
+    try { setIcon(exportBtn, 'file-down'); } catch (_) { exportBtn.setText('Export'); }
+    exportBtn.onclick = () => this.exportChat();
     const newBtn = btns.createEl('button', { cls: 'clickable-icon vco-icon-btn', attr: { 'aria-label': 'New chat' } });
     try { setIcon(newBtn, 'message-square-plus'); } catch (_) { newBtn.setText('New chat'); }
     newBtn.onclick = () => this.reset();
@@ -146,7 +158,11 @@ export class ChatView extends ItemView {
     });
     this.sendBtn = inputRow.createEl('button', { cls: 'mod-cta vco-send', text: 'Send' });
     this.sendBtn.onclick = () => (this.abort ? this.stop() : this.send());
+    this.mentionEl = footer.createDiv({ cls: 'vco-mentions vco-hidden' });
+    this.inputEl.addEventListener('input', () => this.updateMentions());
+    this.inputEl.addEventListener('blur', () => window.setTimeout(() => this.closeMentions(), 150));
     this.inputEl.addEventListener('keydown', (e) => {
+      if (this.mention && this.mentionKey(e)) return;
       if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!this.abort) this.send(); }
     });
 
@@ -280,7 +296,170 @@ export class ChatView extends ItemView {
     this.history = [];
     this.turnVecs = new Map();
     this.summary = null;
+    this.chatId = null;
+    this.chatCreated = null;
+    this.transcript = [];
     this.showEmptyState();
+  }
+
+  /** Put text in the input (from the editor's selection actions) and optionally send it. */
+  askWith(text, { send = false } = {}) {
+    if (this.abort) send = false; // an answer is still streaming: just prepare the next message
+    this.inputEl.value = text;
+    this.inputEl.focus();
+    this.inputEl.setSelectionRange(text.length, text.length);
+    if (send) this.send();
+  }
+
+  /* ------------------------------ @ mentions ------------------------------ */
+
+  /** Notes, canvases, PDFs, bases and folders that can be mentioned. */
+  mentionItems() {
+    const out = [];
+    for (const f of this.app.vault.getFiles()) {
+      const kind = fileKind(f);
+      if (!kind || kind === 'image' || this.plugin.isExcluded(f.path)) continue;
+      out.push({ label: kind === 'note' ? f.basename : f.name, path: f.path, kind, link: kind === 'note' ? this.app.metadataCache.fileToLinktext(f, '') : f.path });
+    }
+    const root = this.app.vault.getRoot();
+    const walk = (folder) => {
+      for (const c of folder.children || []) {
+        if (c.children) { if (!this.plugin.isExcluded(c.path)) out.push({ label: c.name, path: c.path, kind: 'folder' }); walk(c); }
+      }
+    };
+    walk(root);
+    return out;
+  }
+
+  updateMentions() {
+    const el = this.inputEl;
+    const at = mentionAt(el.value, el.selectionStart || 0);
+    if (!at) { this.closeMentions(); return; }
+    if (!this.mentionPool) this.mentionPool = this.mentionItems();
+    const items = rankMentionItems(this.mentionPool, at.query, 8);
+    if (!items.length) { this.closeMentions(); return; }
+    this.mention = { at, items, sel: 0 };
+    this.renderMentions();
+  }
+
+  renderMentions() {
+    const m = this.mention;
+    this.mentionEl.empty();
+    this.mentionEl.removeClass('vco-hidden');
+    m.items.forEach((it, i) => {
+      const row = this.mentionEl.createDiv({ cls: `vco-mention${i === m.sel ? ' is-selected' : ''}` });
+      const icon = row.createSpan({ cls: 'vco-mention-icon' });
+      try { setIcon(icon, { folder: 'folder', canvas: 'layout-dashboard', pdf: 'file-text', base: 'table' }[it.kind] || 'file'); } catch (_) { /* no icon */ }
+      row.createSpan({ cls: 'vco-mention-label', text: it.label });
+      const dir = it.path.includes('/') ? it.path.slice(0, it.path.lastIndexOf('/')) : '';
+      if (dir && it.kind !== 'folder') row.createSpan({ cls: 'vco-mention-path', text: dir });
+      row.onmousedown = (e) => { e.preventDefault(); this.pickMention(i); };
+    });
+  }
+
+  /** Arrow keys, Enter/Tab and Escape while the list is open. Returns true when handled. */
+  mentionKey(e) {
+    const m = this.mention;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      m.sel = (m.sel + (e.key === 'ArrowDown' ? 1 : m.items.length - 1)) % m.items.length;
+      this.renderMentions();
+      return true;
+    }
+    if ((e.key === 'Enter' || e.key === 'Tab') && !e.shiftKey) { e.preventDefault(); this.pickMention(m.sel); return true; }
+    if (e.key === 'Escape') { e.preventDefault(); this.closeMentions(); return true; }
+    return false;
+  }
+
+  pickMention(i) {
+    const m = this.mention;
+    if (!m) return;
+    const el = this.inputEl;
+    const caret = el.selectionStart || 0;
+    const ins = mentionText(m.items[i]);
+    el.value = el.value.slice(0, m.at.start) + ins + el.value.slice(caret).replace(/^\]\]/, '');
+    const pos = m.at.start + ins.length;
+    el.setSelectionRange(pos, pos);
+    this.closeMentions();
+    el.focus();
+  }
+
+  closeMentions() {
+    this.mention = null;
+    this.mentionPool = null;
+    if (this.mentionEl) { this.mentionEl.empty(); this.mentionEl.addClass('vco-hidden'); }
+  }
+
+  /* ------------------------------ saved chats ------------------------------ */
+
+  /** Remember one exchange (and save the chat when saving is on). */
+  async recordExchange(user, assistant) {
+    if (!this.chatId) { this.chatId = newChatId(); this.chatCreated = Date.now(); }
+    if (user) this.transcript.push(user);
+    if (assistant) this.transcript.push(assistant);
+    await this.persistChat();
+  }
+
+  chatRecord() {
+    const first = this.transcript.find((m) => m.role === 'user');
+    return {
+      id: this.chatId, title: this.chatTitle || chatTitle(first ? first.text : ''), created: this.chatCreated || Date.now(),
+      model: this.plugin.settings.chatModel, history: this.history, summary: this.summary || null, transcript: this.transcript,
+    };
+  }
+
+  async persistChat() {
+    const p = this.plugin;
+    if (p.settings.saveChats === false || !this.chatId) return;
+    try { await p.chats.save(this.chatRecord(), Number(p.settings.maxSavedChats) || 200); } catch (e) { console.warn('[vault-chat] saving the chat failed', e); }
+  }
+
+  /** Show a saved chat and continue it. */
+  async loadChat(id) {
+    const chat = await this.plugin.chats.load(id);
+    this.reset();
+    this.chatId = chat.id;
+    this.chatCreated = chat.created;
+    this.chatTitle = chat.title;
+    this.history = Array.isArray(chat.history) ? chat.history : [];
+    this.summary = chat.summary || null;
+    this.transcript = Array.isArray(chat.transcript) ? chat.transcript : [];
+    this.messagesEl.empty();
+    for (const m of this.transcript) await this.renderSaved(m);
+    if (!this.transcript.length) this.showEmptyState();
+    this.scrollDown(true);
+  }
+
+  async renderSaved(m) {
+    if (m.role === 'note') { this.messagesEl.createDiv({ cls: 'vco-action vco-action-read vco-saved-note', text: m.text }); return; }
+    const el = this.addMessage(m.role);
+    if (m.role === 'user') {
+      el.body.setText(m.text);
+      if (m.images && m.images.length) el.wrap.createDiv({ cls: 'vco-msg-images-note', text: `🖼 ${m.images.join(', ')}` });
+      return;
+    }
+    if (m.actions && m.actions.length) {
+      const acts = el.body.createDiv({ cls: 'vco-actions' });
+      for (const a of m.actions) this.renderAction(acts, { kind: a.kind, label: a.label, path: a.path });
+    }
+    const seg = el.body.createDiv({ cls: 'vco-seg markdown-rendered' });
+    await this.renderAnswer(seg, m.text || '(no answer)');
+    const register = new SourceRegister();
+    for (const src of m.sources || []) register.items.push(Object.assign({ key: `${src.url || src.path}#${register.items.length}` }, src));
+    this.linkCitations(el.body, register);
+    const used = { register, cited: m.cited || [], guessed: m.guessed || [], read: m.read || [], changed: m.changed || [], notUsed: [], openWindow: m.openWindow || null };
+    used.count = used.cited.length + used.guessed.length + used.read.length + used.changed.length + (used.openWindow ? 1 : 0);
+    if (used.count) { used.any = true; this.renderSources(el.wrap, used); }
+  }
+
+  /** Save the current chat as a note in the export folder and open it. */
+  async exportChat() {
+    if (!this.transcript.length) { new Notice('Vault chat: nothing to save yet.'); return; }
+    try {
+      const f = await this.plugin.exportChatNote(this.chatRecord());
+      new Notice(`Vault chat: saved ${f.path}`);
+      this.app.workspace.openLinkText(f.path, '', true);
+    } catch (e) { new Notice(`Vault chat: couldn't save the chat: ${e.message}`); }
   }
 
   stop() {
@@ -389,11 +568,34 @@ export class ChatView extends ItemView {
     if (p.stats().files && (this.useVault || p.settings.includeActiveNote)) {
       // Use the last user turn too, so short follow-up questions still retrieve sensibly.
       const prev = this.history.filter((m) => m.role === 'user').slice(-1).map((m) => parseInlineFilters(m.content).query);
-      // folder:, tag:, after:, before:, kind: in the message narrow the search.
-      const { query: asked, filters } = parseInlineFilters(question);
+      // folder:, tag:, after:, before:, kind: in the message narrow the search; so does @Folder/.
+      const { query: inlineQuery, filters: inlineFilters } = parseInlineFilters(question);
+      const { folders } = parseMentions(question);
+      const filters = folders.length && !(inlineFilters && inlineFilters.folder) ? Object.assign({}, inlineFilters, { folder: folders }) : inlineFilters;
+      const asked = inlineQuery.replace(/@\[\[([^\]|#]+)[^\]]*\]\]/g, '$1').replace(/(^|\s)@(?:[^\s@[\]/]+\/)+/g, '$1').trim() || inlineQuery;
       const q = prev.length && asked.length < 80 ? `${prev[0]}\n${asked}` : asked;
       hits = await p.search(q, Number(p.settings.topK), { relevance, perNote: Number(p.settings.maxPerNote) || 0, filters });
       if (filters) parts.push(`(Vault excerpts are limited to: ${Object.entries(filters).map(([k, v]) => `${k} ${[].concat(v).join(', ')}`).join('; ')}.)`);
+    }
+
+    // Notes mentioned with @[[…]] come in full (up to a share of the budget), numbered first.
+    const pinned = new Set();
+    for (const name of parseMentions(question).notes) {
+      const file = this.app.metadataCache.getFirstLinkpathDest(name, '') || this.app.vault.getAbstractFileByPath(name);
+      if (!(file instanceof TFile) || pinned.has(file.path)) {
+        if (!(file instanceof TFile)) parts.push(`(The user mentioned "${name}", but there is no such note.)`);
+        continue;
+      }
+      pinned.add(file.path);
+      let text = '';
+      try {
+        text = fileKind(file) === 'note' ? stripFrontmatter(await this.app.vault.cachedRead(file)).body : await p.readAsText(file, { maxChars: 20000 });
+      } catch (e) { parts.push(`(Couldn't read ${file.path}: ${e.message})`); continue; }
+      const max = Math.max(1000, Math.min(12000, Math.floor(budget / 2)));
+      const cut = text.slice(0, max);
+      sources.push({ path: file.path, heading: '', kind: fileKind(file) || 'note', text: cut, via: 'pinned' });
+      parts.push(`[${sources.length}] ${file.path} (mentioned by the user, ${cut.length < text.length ? 'beginning' : 'whole note'})\n${cut}${cut.length < text.length ? '\n…(truncated; use read_note for the rest)' : ''}`);
+      budget -= cut.length;
     }
 
     let activeRelevant = false;
@@ -450,7 +652,7 @@ export class ChatView extends ItemView {
 
     if (this.useVault) {
       const openPath = activeRelevant ? (this.app.workspace.getActiveFile() || {}).path : null;
-      for (const h of mergeAdjacentHits(hits.filter((x) => x.path !== openPath))) {
+      for (const h of mergeAdjacentHits(hits.filter((x) => x.path !== openPath && !pinned.has(x.path)))) {
         if (h.text.length > budget) continue;
         sources.push(h);
         const label = h.kind === 'image' ? `${h.path} (image; description below)` : `${h.path}${h.heading ? ' > ' + h.heading : ''}`;
@@ -490,6 +692,7 @@ export class ChatView extends ItemView {
     const finalParts = []; // assistant text across rounds, for history
     const actionLog = []; // edits made, remembered for follow-ups
     const changedFiles = new Set();
+    const shownActions = []; // for the saved chat
     let seg = null;
     let scheduled = false;
     let histQuestion = question;
@@ -706,7 +909,7 @@ export class ChatView extends ItemView {
             if (++failedInARow >= maxFailed) stopAfterRound = true;
           } else failedInARow = 0;
           pendingEl.remove();
-          if (action) this.renderAction(actionsEl, action);
+          if (action) { this.renderAction(actionsEl, action); shownActions.push({ kind: action.kind, label: action.label, path: action.path }); }
           if (action && action.kind === 'edit') { actionLog.push(action.label); changedFiles.add(action.path || ''); }
           if (native) msgs.push({ role: 'tool', content: result, tool_name: name, tool_call_id: call.id });
           else msgs.push({ role: 'user', content: `Result of ${name}:\n${result}`, images: toolImages });
@@ -738,6 +941,10 @@ export class ChatView extends ItemView {
       if (actionLog.length) histAnswer += `\n\n(Changes made: ${actionLog.join('; ')})`;
       this.history.push({ role: 'assistant', content: histAnswer.trim() || '(no answer)' });
       this.updateSummary();
+      await this.recordExchange(
+        { role: 'user', text: question, images: attached.length ? attached.map((x) => x.name) : undefined },
+        { role: 'assistant', text: finalText, sources: register.items.map(slimSource), cited: used.cited, guessed: used.guessed, read: used.read, changed: used.changed, openWindow: used.openWindow, actions: shownActions },
+      );
     } catch (e) {
       status.remove();
       if (e.name === 'AbortError') {
@@ -746,6 +953,7 @@ export class ChatView extends ItemView {
         if (finalParts.length || answer || actionLog.length) {
           this.history.push({ role: 'user', content: histQuestion });
           this.history.push({ role: 'assistant', content: (finalParts.join('\n\n') || answer) + (actionLog.length ? `\n\n(Changes made: ${actionLog.join('; ')})` : '') });
+          await this.recordExchange({ role: 'user', text: question }, { role: 'assistant', text: `${finalParts.join('\n\n') || answer}\n\n*(stopped)*`, actions: shownActions });
         }
       } else {
         a.body.createDiv({ cls: 'vco-error', text: `Error: ${e.message}` });
@@ -1060,6 +1268,10 @@ export class ChatView extends ItemView {
     this.linkCitations(a.body, register);
     this.history.push({ role: 'user', content: `(Research request) ${question}` });
     this.history.push({ role: 'assistant', content: report.replace(/\[(\d{1,3})\]/g, (m, n) => { const src = register.get(Number(n)); return src ? `(${src.path || src.url})` : m; }) });
+    await this.recordExchange(
+      { role: 'user', text: question, research: true },
+      { role: 'assistant', text: report, sources: register.items.map(slimSource), cited: used.cited, guessed: used.guessed, read: used.read, changed: [] },
+    );
 
     // Save as note: the report with a numbered source list.
     const bar = a.wrap.createDiv({ cls: 'vco-msg-footer' });
@@ -1188,6 +1400,7 @@ export class ChatView extends ItemView {
           undo.querySelector('.vco-action-btn-text').setText('Undone');
           this.history.push({ role: 'user', content: `(I undid this change: ${action.label})` });
           this.history.push({ role: 'assistant', content: 'Understood, that change was reverted.' });
+          if (this.chatId) await this.recordExchange({ role: 'note', text: `Undone: ${action.label}` }, null);
         } catch (err) {
           undo.disabled = false;
           new Notice(`Undo failed: ${err.message}`);

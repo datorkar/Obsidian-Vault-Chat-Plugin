@@ -78,6 +78,9 @@ export const DEFAULT_SETTINGS = {
   researchWebPages: 3, // web pages read per sub-question
   researchVaultHits: 4, // vault excerpts per sub-question
   researchFolder: 'Research', // where "Save as note" puts reports
+  saveChats: true, // keep conversations (chat history button)
+  maxSavedChats: 200,
+  chatExportFolder: 'Vault Chat', // where "Save chat as note" puts chats
   researchReportThinking: 'short', // thinking before the report: 'off', 'short' (capped) or 'full' (as the Thinking toggle) // { ranked: [url], ms: { url: ms }, at } — the picked public instances
 };
 
