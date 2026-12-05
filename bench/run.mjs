@@ -94,8 +94,8 @@ const configs = [
   ['semantic only', { keywordSearch: false, linkBoost: 0 }],
   ['hybrid', { keywordSearch: true, keywordWeight: 1, linkBoost: 0 }],
   ['hybrid + links', { keywordSearch: true, keywordWeight: 1, linkBoost: 0.5 }],
-  ['hybrid, kw ×0.5', { keywordSearch: true, keywordWeight: 0.5, linkBoost: 0.5 }],
-  ['hybrid, kw ×2', { keywordSearch: true, keywordWeight: 2, linkBoost: 0.5 }],
+  ['hybrid, kw ×0.5', { keywordSearch: true, keywordWeight: 0.5, linkBoost: 0 }],
+  ['hybrid, kw ×2', { keywordSearch: true, keywordWeight: 2, linkBoost: 0 }],
 ];
 
 const notesOf = (hits) => [...new Set(hits.map((h) => h.path))];

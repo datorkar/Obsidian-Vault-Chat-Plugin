@@ -36,7 +36,7 @@ export const DEFAULT_SETTINGS = {
   topK: 8,
   keywordSearch: true, // hybrid search: keyword (BM25) matches join the semantic ones
   keywordWeight: 1, // weight of keyword matches in the combined ranking (0–2)
-  linkBoost: 0.5, // lift notes linked to/from the best matches (0 = off)
+  linkBoost: 0, // lift notes linked to/from the best matches (0 = off)
   rerankModel: '', // optional reranking model, applied to the best candidates
   rerankCandidates: 30,
   indexQuantize: 'int8', // how vectors are saved: 'int8' (4× smaller) or 'f32' (exact)

@@ -737,7 +737,7 @@ var DEFAULT_SETTINGS = {
   // hybrid search: keyword (BM25) matches join the semantic ones
   keywordWeight: 1,
   // weight of keyword matches in the combined ranking (0–2)
-  linkBoost: 0.5,
+  linkBoost: 0,
   // lift notes linked to/from the best matches (0 = off)
   rerankModel: "",
   // optional reranking model, applied to the best candidates

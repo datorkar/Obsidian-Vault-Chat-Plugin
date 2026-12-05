@@ -81,7 +81,7 @@ For each message, the plugin sends only the parts of your vault that matter for 
 Search combines two kinds of matches into one ranking:
 - **Semantic** (embeddings): finds notes that mean the same thing in other words.
 - **Keyword** (BM25): finds exact words that embeddings tend to miss: names, tags, acronyms, console variables and identifiers like `BP_DoorActor`, `r.Streaming.PoolSize` or `MF_TriplanarProjection`. Compound names also match their parts (`BP_DoorActor` matches "door actor"). Turn it off or change its weight under **Retrieval → Keyword search**.
-- **Follow links** gives notes that link to, or are linked from, the best matches a small lift.
+- **Follow links** gives notes that link to, or are linked from, the best matches a small lift. Off by default: on the benchmark vault it lowered ranking quality; it can help in heavily linked vaults.
 - An optional **Reranking model** reorders the best candidates. A dedicated reranker (for example `bge-reranker` on llama.cpp server, vLLM or Infinity, using their `/rerank` endpoint) is fast and precise. Any chat model also works, at the cost of one extra call per question. If reranking fails, the normal order is used.
 
 ### Narrowing a search

@@ -4,7 +4,7 @@
 ### Search
 - **Hybrid search:** keyword (BM25) matches are combined with semantic matches, so exact names, tags, acronyms, console variables and identifiers (`BP_DoorActor`, `r.Streaming.PoolSize`) are found. The keyword index updates incrementally and is built in the background, so large vaults don't freeze Obsidian.
 - **Filters:** type `folder:`, `tag:`, `after:`, `before:` or `kind:` in a message, or `@Folder/`. The model's `search_vault` tool takes `folder`, `tag`, `after`, `before` and `property`.
-- **Follow links:** notes linked to or from the best matches get a small lift (setting).
+- **Follow links:** notes linked to or from the best matches get a small lift (setting, off by default).
 - **Reranking model (optional):** a `/rerank` endpoint on OpenAI-compatible servers, or any chat model.
 - Faster top-k selection without sorting every chunk.
 
