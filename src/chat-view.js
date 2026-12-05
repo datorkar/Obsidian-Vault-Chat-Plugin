@@ -1,0 +1,1224 @@
+import { ItemView, MarkdownRenderer, Notice, Platform, TFile, normalizePath, setIcon } from 'obsidian';
+import { canvasCardLabel, canvasId, shortCanvasIds } from './canvas.js';
+import { AGENT_PROMPT, MEMORY_SUMMARY_PROMPT, NUDGE_PROMPT, READONLY_PROMPT, RESEARCH_CONDENSE_PROMPT, RESEARCH_EXTRACT_PROMPT, RESEARCH_PLAN_PROMPT, RESEARCH_REPORT_PROMPT, VIEW_TYPE, WEB_PROMPT, parseResearchPlan } from './constants.js';
+import { IMAGE_MIME, SourceRegister, citedNumbers, claimsChange, estimateTokens, hideToolMarkup, imageQuestionPrompt, isImageExt, likelyUsed, looksLikeEditRequest, parseTextToolCalls, splitThinking } from './helpers.js';
+import { bytesToB64, dot, embedPrefixes, fileKind, mergeAdjacentHits, stripFrontmatter } from './indexing.js';
+import { OllamaSetupModal, canOfferOllamaSetup } from './installer.js';
+import { mimeFromB64, parseRef } from './providers.js';
+import { toolReference } from './tool-args.js';
+import { VaultTools } from './vault-tools.js';
+
+/* ------------------------------ chat view ------------------------------ */
+
+export class ChatView extends ItemView {
+  constructor(leaf, plugin) {
+    super(leaf);
+    this.plugin = plugin;
+    this.history = []; // { role, content } (content without injected context)
+    this.abort = null;
+    this.useVault = true;
+    this.tools = new VaultTools(plugin);
+    this.attachments = []; // { name, blob, url }
+    this.objectUrls = [];
+  }
+
+  getViewType() { return VIEW_TYPE; }
+  getDisplayText() { return 'Vault chat'; }
+  getIcon() { return 'message-square'; }
+
+  async onOpen() {
+    const root = this.contentEl;
+    root.empty();
+    root.addClass('vco-root');
+
+    const header = root.createDiv({ cls: 'vco-header' });
+    this.statsEl = header.createDiv({ cls: 'vco-stats' });
+    const btns = header.createDiv({ cls: 'vco-header-buttons' });
+    const newBtn = btns.createEl('button', { cls: 'clickable-icon vco-icon-btn', attr: { 'aria-label': 'New chat' } });
+    try { setIcon(newBtn, 'message-square-plus'); } catch (_) { newBtn.setText('New chat'); }
+    newBtn.onclick = () => this.reset();
+
+    this.messagesEl = root.createDiv({ cls: 'vco-messages' });
+    // Scrolling up while an answer streams stops the auto-scroll; scrolling back down resumes it.
+    this.followBottom = true;
+    this.messagesEl.addEventListener('scroll', () => {
+      const m = this.messagesEl;
+      this.followBottom = m.scrollHeight - m.scrollTop - m.clientHeight < 60;
+    }, { passive: true });
+    this.messagesEl.on('click', 'a.internal-link', (evt, a) => {
+      evt.preventDefault();
+      const href = a.getAttr('data-href') || a.getAttr('href');
+      if (href) this.app.workspace.openLinkText(href, '', evt.ctrlKey || evt.metaKey);
+    });
+
+    const footer = root.createDiv({ cls: 'vco-footer' });
+    const toggles = footer.createDiv({ cls: 'vco-toggles' });
+    const vaultLbl = toggles.createEl('label');
+    const vaultCb = vaultLbl.createEl('input', { type: 'checkbox' });
+    vaultCb.checked = this.useVault;
+    vaultCb.onchange = () => { this.useVault = vaultCb.checked; };
+    vaultLbl.appendText(' Search vault');
+    const webLbl = toggles.createEl('label', { attr: { title: 'Let the model search the web and read pages. Your search terms go to the search service set in settings.' } });
+    const webCb = webLbl.createEl('input', { type: 'checkbox' });
+    webCb.checked = this.plugin.settings.webSearch !== false;
+    webCb.onchange = async () => { this.plugin.settings.webSearch = webCb.checked; await this.plugin.saveSettings(); };
+    webLbl.appendText(' Web search');
+    this.webCb = webCb;
+    const activeLbl = toggles.createEl('label');
+    const activeCb = activeLbl.createEl('input', { type: 'checkbox' });
+    activeCb.checked = this.plugin.settings.includeActiveNote;
+    activeCb.onchange = async () => {
+      this.plugin.settings.includeActiveNote = activeCb.checked;
+      await this.plugin.saveSettings();
+    };
+    activeLbl.appendText(' Include open window');
+    const editLbl = toggles.createEl('label', { attr: { title: 'Let the model create and change notes, canvases and bases (asks first if "Ask before each edit" is on).' } });
+    const editCb = editLbl.createEl('input', { type: 'checkbox' });
+    editCb.checked = this.plugin.settings.allowEdits;
+    editCb.onchange = async () => {
+      this.plugin.settings.allowEdits = editCb.checked;
+      await this.plugin.saveSettings();
+    };
+    editLbl.appendText(' Allow edits');
+    this.editCb = editCb;
+    this.thinkLbl = toggles.createEl('label', { cls: 'vco-think-toggle', attr: { title: 'Let the model reason before it answers. Often better answers and tool use, but slower.' } });
+    const thinkCb = this.thinkLbl.createEl('input', { type: 'checkbox' });
+    thinkCb.checked = this.plugin.settings.thinking !== false;
+    thinkCb.onchange = async () => {
+      this.plugin.settings.thinking = thinkCb.checked;
+      await this.plugin.saveSettings();
+    };
+    this.thinkLbl.appendText(' Thinking');
+    this.thinkCb = thinkCb;
+    const resLbl = toggles.createEl('label', { attr: { title: 'Deep research: the model plans sub-questions (you can edit them), the plugin searches your vault and the web for each, and the model writes a cited report.' } });
+    const resCb = resLbl.createEl('input', { type: 'checkbox' });
+    resCb.checked = !!this.researchMode;
+    resCb.onchange = () => { this.researchMode = resCb.checked; this.inputEl.placeholder = resCb.checked ? 'What should be researched?' : this.defaultPlaceholder; };
+    resLbl.appendText(' Research');
+    this.researchCb = resCb;
+    this.thinkLbl.style.display = 'none';
+    this.updateThinkToggle();
+
+    this.attachEl = footer.createDiv({ cls: 'vco-attachments' });
+    const inputRow = footer.createDiv({ cls: 'vco-input-row' });
+    const fileInput = inputRow.createEl('input', { type: 'file', attr: { accept: 'image/png,image/jpeg,image/webp', multiple: '' } });
+    fileInput.style.display = 'none';
+    fileInput.onchange = () => {
+      for (const f of Array.from(fileInput.files || [])) this.addAttachment(f, f.name);
+      fileInput.value = '';
+    };
+    const attachBtn = inputRow.createEl('button', { cls: 'clickable-icon vco-attach', attr: { 'aria-label': 'Attach image' } });
+    try { setIcon(attachBtn, 'image-plus'); } catch (_) { attachBtn.setText('+'); }
+    attachBtn.onclick = () => fileInput.click();
+    this.inputEl = inputRow.createEl('textarea', {
+      cls: 'vco-input',
+      attr: { placeholder: 'Ask about your vault…', title: 'Enter to send, Shift+Enter for a new line. Paste or drop images to include them.', rows: '2' },
+    });
+    this.defaultPlaceholder = this.inputEl.placeholder;
+    this.inputEl.addEventListener('paste', (e) => {
+      const items = Array.from((e.clipboardData && e.clipboardData.items) || []);
+      const imgs = items.filter((i) => i.kind === 'file' && i.type.startsWith('image/'));
+      if (!imgs.length) return;
+      e.preventDefault();
+      imgs.forEach((i, n) => this.addAttachment(i.getAsFile(), `pasted-image-${n + 1}.${IMAGE_MIME[i.type] || 'png'}`));
+    });
+    footer.addEventListener('dragover', (e) => { e.preventDefault(); footer.addClass('vco-dragover'); });
+    footer.addEventListener('dragleave', () => footer.removeClass('vco-dragover'));
+    footer.addEventListener('drop', async (e) => {
+      footer.removeClass('vco-dragover');
+      const files = Array.from((e.dataTransfer && e.dataTransfer.files) || []).filter((f) => f.type.startsWith('image/'));
+      if (files.length) {
+        e.preventDefault();
+        files.forEach((f) => this.addAttachment(f, f.name));
+        return;
+      }
+      // Dragged from Obsidian's file explorer: resolve the vault file.
+      const text = e.dataTransfer && e.dataTransfer.getData('text/plain');
+      const m = text && /!?\[\[([^\]|#]+)/.exec(text);
+      const target = m && this.app.metadataCache.getFirstLinkpathDest(m[1], '');
+      if (target instanceof TFile && isImageExt(target.extension)) {
+        e.preventDefault();
+        const buf = await this.app.vault.readBinary(target);
+        const ext = target.extension.toLowerCase();
+        this.addAttachment(new Blob([buf], { type: ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg' }), target.path);
+      }
+    });
+    this.sendBtn = inputRow.createEl('button', { cls: 'mod-cta vco-send', text: 'Send' });
+    this.sendBtn.onclick = () => (this.abort ? this.stop() : this.send());
+    this.inputEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!this.abort) this.send(); }
+    });
+
+    this.renderAttachments();
+    this.refreshStats();
+    this.showEmptyState();
+
+    // Keep the input clear of Obsidian's floating status bar.
+    const update = () => this.updateBottomInset();
+    this.registerEvent(this.app.workspace.on('layout-change', update));
+    this.registerEvent(this.app.workspace.on('css-change', update));
+    this.registerDomEvent(window, 'resize', update);
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver = new ResizeObserver(update);
+      this.resizeObserver.observe(this.contentEl);
+    }
+    window.setTimeout(update, 0);
+  }
+
+  /** How far the status bar overlaps this panel's bottom edge, as a CSS variable. */
+  updateBottomInset() {
+    const root = this.contentEl;
+    if (!root || !root.isConnected) return;
+    let inset = 0;
+    const bar = document.querySelector('.app-container .status-bar') || document.querySelector('.status-bar');
+    // (offsetParent is always null for the fixed-position status bar, so check its boxes instead.)
+    if (bar && bar.getClientRects().length > 0) {
+      const b = bar.getBoundingClientRect();
+      const r = root.getBoundingClientRect();
+      const overlapsSideways = b.left < r.right && b.right > r.left;
+      if (b.height > 0 && overlapsSideways && b.top < r.bottom) inset = Math.ceil(r.bottom - b.top);
+    }
+    inset = Math.max(0, Math.min(inset, 80));
+    if (this.lastInset !== inset) {
+      this.lastInset = inset;
+      root.style.setProperty('--vco-bottom-inset', `${inset}px`);
+    }
+  }
+
+  async onClose() {
+    if (this.resizeObserver) { this.resizeObserver.disconnect(); this.resizeObserver = null; }
+    this.stop();
+    for (const u of this.objectUrls) URL.revokeObjectURL(u);
+    this.objectUrls = [];
+  }
+
+  addAttachment(blob, name) {
+    if (!blob) return;
+    if (!IMAGE_MIME[blob.type]) { new Notice(`Vault chat: ${name} isn't a PNG, JPEG or WebP image.`); return; }
+    const maxMB = Number(this.plugin.settings.maxImageMB) || 10;
+    if (blob.size > maxMB * 1e6) { new Notice(`Vault chat: ${name} is larger than ${maxMB} MB.`); return; }
+    if (this.attachments.length >= Number(this.plugin.settings.maxChatImages)) {
+      new Notice(`Vault chat: at most ${this.plugin.settings.maxChatImages} images per message.`);
+      return;
+    }
+    const url = URL.createObjectURL(blob);
+    this.objectUrls.push(url);
+    this.attachments.push({ name, blob, url });
+    this.renderAttachments();
+  }
+
+  renderAttachments() {
+    this.attachEl.empty();
+    this.attachEl.toggleClass('vco-hidden', !this.attachments.length);
+    this.attachments.forEach((a, i) => {
+      const chip = this.attachEl.createDiv({ cls: 'vco-thumb' });
+      chip.createEl('img', { attr: { src: a.url, alt: a.name, title: a.name } });
+      const x = chip.createEl('button', { cls: 'vco-thumb-remove', text: '×', attr: { 'aria-label': 'Remove image' } });
+      x.onclick = () => { this.attachments.splice(i, 1); this.renderAttachments(); };
+    });
+  }
+
+  /** Show the Thinking toggle only when the chat model can think. */
+  async updateThinkToggle() {
+    if (!this.thinkLbl) return;
+    const ref = this.plugin.settings.chatModel;
+    let can = false;
+    try { can = !!ref && this.plugin.isConfigured() && await this.plugin.supportsThinking(ref); } catch (_) { /* unknown: hide */ }
+    if (ref !== this.plugin.settings.chatModel) return; // changed meanwhile
+    this.thinkLbl.style.display = can ? '' : 'none';
+    if (this.thinkCb) this.thinkCb.checked = this.plugin.settings.thinking !== false;
+  }
+
+  refreshStats() {
+    this.updateThinkToggle();
+    if (!this.statsEl) return;
+    if (!this.plugin.isConfigured()) { this.statsEl.setText('Not set up'); return; }
+    const s = this.plugin.stats();
+    const model = this.plugin.modelLabel(this.plugin.settings.chatModel);
+    this.statsEl.setText(
+      this.plugin.indexing
+        ? `Indexing… · ${model}`
+        : `${this.plugin.countsText(s).replace(/, /g, ' · ')} · ${model}`
+    );
+  }
+
+  onSetupChanged() {
+    // Refresh the placeholder only if no conversation is on screen.
+    if (!this.history.length && !this.abort) this.showEmptyState();
+  }
+
+  showEmptyState() {
+    this.messagesEl.empty();
+    const e = this.messagesEl.createDiv({ cls: 'vco-empty' });
+    if (!this.plugin.isConfigured()) {
+      e.addClass('vco-setup');
+      e.createEl('p', { text: 'Vault chat isn\'t set up yet.' });
+      e.createEl('p', { text: `To start: ${this.plugin.missingSetup().join(', ')}.` });
+      const row = e.createDiv({ cls: 'vco-setup-actions' });
+      const b = row.createEl('button', { cls: 'mod-cta', text: 'Open settings' });
+      b.onclick = () => this.plugin.openSettings();
+      // No Ollama here yet: offer to install it (checked once, quickly).
+      if (Platform && Platform.isDesktopApp) {
+        this.plugin.refreshModels().then(() => {
+          if (!canOfferOllamaSetup(this.plugin) || !row.isConnected) return;
+          e.createEl('p', { cls: 'vco-hint', text: 'Don\'t have Ollama yet?' });
+          const inst = row.createEl('button', { text: 'Install Ollama and models' });
+          inst.onclick = () => new OllamaSetupModal(this.app, this.plugin).open();
+        }).catch(() => {});
+      }
+      return;
+    }
+    const remote = this.plugin.isCloudRef(this.plugin.settings.chatModel);
+    e.createEl('p', { text: `Ask anything about your notes. Relevant excerpts are retrieved from your vault and sent to ${remote ? `${this.plugin.getProvider(parseRef(this.plugin.settings.chatModel).pid).name} (remote server) 🌐` : 'your local model'}.` });
+    e.createEl('p', { cls: 'vco-hint', text: 'Enter to send · Shift+Enter for a new line · paste or drop images to include them' });
+    if (!this.plugin.stats().files) e.createEl('p', { text: this.plugin.settings.autoIndex ? 'Your vault is being indexed. This happens once; after that, changed notes update by themselves.' : 'Your vault is not indexed yet. Run "Update index" from the command palette, or turn on "Keep index up to date automatically" in settings.', cls: 'vco-warn' });
+  }
+
+  reset() {
+    this.stop();
+    this.history = [];
+    this.turnVecs = new Map();
+    this.summary = null;
+    this.showEmptyState();
+  }
+
+  stop() {
+    if (this.abort) { this.abort.abort(); this.abort = null; }
+    if (this.sendBtn) this.sendBtn.setText('Send');
+  }
+
+  addMessage(role) {
+    const empty = this.messagesEl.querySelector('.vco-empty');
+    if (empty) empty.remove();
+    const wrap = this.messagesEl.createDiv({ cls: `vco-msg vco-${role}` });
+    const body = wrap.createDiv({ cls: 'vco-body markdown-rendered' });
+    return { wrap, body };
+  }
+
+  /**
+   * A reply: the model's reasoning as a quiet foldable line ("Thinking…" while it streams), then the
+   * answer as Markdown. Called many times a second while streaming, so it updates in place: the
+   * fold stays the same element (clicks and scrolling keep working), its text follows the end only
+   * while you're at the bottom of it, and the answer is only re-rendered when it changed.
+   */
+  async renderAnswer(el, text, suffix = '') {
+    const { thinking, rest } = splitThinking(text);
+    const child = (cls) => Array.from(el.children).find((c) => c.classList.contains(cls)) || null;
+    let d = child('vco-thinking');
+    let ans = child('vco-answer');
+    if (thinking.length) {
+      if (!d) {
+        d = el.createEl('details', { cls: 'vco-thinking' });
+        d.createEl('summary');
+        d.createDiv({ cls: 'vco-thinking-body' });
+        if (el.firstChild !== d) el.insertBefore(d, el.firstChild);
+      }
+      const live = thinking.some((t) => !t.done) && !rest;
+      d.toggleClass('vco-live', live);
+      const summary = d.firstChild; const label = live ? 'Thinking…' : 'Thought process';
+      if (summary.textContent !== label) summary.setText(label);
+      const body = d.lastChild; const txt = thinking.map((t) => t.text).join('\n\n');
+      if (body.textContent !== txt) {
+        const atEnd = body.scrollHeight - body.scrollTop - body.clientHeight < 24;
+        if (txt.startsWith(body.textContent) && body.firstChild) body.appendText(txt.slice(body.textContent.length));
+        else body.setText(txt);
+        if (atEnd) body.scrollTop = body.scrollHeight;
+      }
+    } else if (d) d.remove();
+    const md = rest + suffix;
+    if (md) {
+      if (!ans) ans = el.createDiv({ cls: 'vco-answer' });
+      if (ans.vcoMd !== md) { ans.vcoMd = md; await this.renderMarkdown(ans, md); }
+    } else if (ans) ans.remove();
+  }
+
+  async renderMarkdown(el, md) {
+    el.empty();
+    if (MarkdownRenderer.render) await MarkdownRenderer.render(this.app, md, el, '', this);
+    else await MarkdownRenderer.renderMarkdown(md, el, '', this);
+  }
+
+  /** Follow new content only while you're at the bottom; force when you send something. */
+  scrollDown(force = false) {
+    const m = this.messagesEl;
+    if (force) this.followBottom = true;
+    if (this.followBottom === false) return;
+    m.scrollTop = m.scrollHeight;
+  }
+
+  /**
+   * What the user is looking at in the main area: the file, plus text selected in a note or
+   * cards selected on a canvas. (The canvas selection uses Obsidian's internal canvas object,
+   * so it's read defensively.)
+   */
+  getOpenWindow() {
+    const ws = this.app.workspace;
+    const file = ws.getActiveFile();
+    const out = { file, kind: file ? fileKind(file) : null, selection: '', cardIds: [] };
+    if (!file) return out;
+    let recent = null;
+    try { recent = ws.getMostRecentLeaf ? ws.getMostRecentLeaf() : null; } catch (_) { /* older Obsidian */ }
+    const leaves = [recent, ...ws.getLeavesOfType('markdown'), ...ws.getLeavesOfType('canvas')];
+    const view = leaves.map((l) => l && l.view).find((v) => v && v.file && v.file.path === file.path);
+    try {
+      if (view && view.editor && typeof view.editor.getSelection === 'function') out.selection = String(view.editor.getSelection() || '').trim();
+    } catch (_) { /* no editor */ }
+    try {
+      const sel = view && view.canvas && view.canvas.selection;
+      if (sel && typeof sel[Symbol.iterator] === 'function') {
+        out.cardIds = [...sel].map((n) => n && (n.id || (typeof n.getData === 'function' && n.getData().id))).filter(Boolean);
+      }
+    } catch (_) { /* no canvas */ }
+    return out;
+  }
+
+  /**
+   * Build the vault context for one question: only excerpts that are relevant to it, and the open
+   * note only when the question is about it. Returns { context, sources, activeRelevant }.
+   */
+  async buildContext(question) {
+    const p = this.plugin;
+    const parts = [];
+    const sources = [];
+    let budget = Number(p.settings.maxContextChars);
+    const relevance = p.settings.relevance || 'balanced';
+
+    // Search first: its scores also tell whether the open window is related.
+    let hits = Object.assign([], { meta: null });
+    if (p.stats().files && (this.useVault || p.settings.includeActiveNote)) {
+      // Use the last user turn too, so short follow-up questions still retrieve sensibly.
+      const prev = this.history.filter((m) => m.role === 'user').slice(-1).map((m) => m.content);
+      const q = prev.length && question.length < 80 ? `${prev[0]}\n${question}` : question;
+      hits = await p.search(q, Number(p.settings.topK), { relevance, perNote: Number(p.settings.maxPerNote) || 0 });
+    }
+
+    let activeRelevant = false;
+    const win = p.settings.includeActiveNote ? this.getOpenWindow() : { file: null };
+    if (p.settings.includeActiveNote) {
+      const file = win.file;
+      const kind = win.kind;
+      if (file && kind) {
+        const meta = hits.meta;
+        const asked = Boolean(win.selection) || win.cardIds.length > 0 ||
+          /\b(this|these|the current|the open|current|open|active|my open|selected)\s+(note|page|file|canvas|cards?|groups?|document|doc|pdf|base|table|view|image|picture|photo|diagram|window|text|selection|part|section)\b|\b(in|on|of|from) (here|this)\b|\bthis one\b|\b(selection|selected|highlighted)\b/i.test(question) ||
+          question.toLowerCase().includes(file.basename.toLowerCase());
+        const score = meta && meta.bestByPath ? meta.bestByPath.get(file.path) : undefined;
+        // Related if the user refers to it, a kept excerpt comes from it, it scores well above
+        // average, or it can't be judged (not indexed, or relevance filtering is off).
+        activeRelevant = relevance === 'off' || asked || hits.some((h) => h.path === file.path) ||
+          score === undefined || (meta.n >= 30 ? meta.z(score) >= 2 : score >= meta.best - 0.2);
+        if (!activeRelevant) {
+          parts.push(`(The user has "${file.path}" open, but it doesn't look related to this message, so it isn't included. Use read_note if you need it.)`);
+        }
+      }
+      if (activeRelevant && ['note', 'canvas', 'pdf', 'base'].includes(kind)) {
+        const max = Math.min(kind === 'note' ? 4000 : 6000, Math.floor(budget / 2));
+        let text = '';
+        try {
+          text = kind === 'note'
+            ? stripFrontmatter(await this.app.vault.cachedRead(file)).body
+            : await p.readAsText(file, { maxChars: max + 1, ids: kind === 'canvas' }); // canvas ids let the model act on cards
+        } catch (e) { console.warn('[vault-chat] could not read open file', e); }
+        if (kind === 'pdf' && !text) text = '(This PDF has no text layer — probably a scan.)';
+        const cut = text.slice(0, max);
+        const what = { note: 'note', canvas: 'canvas (ids in [brackets])', pdf: 'PDF', base: 'base (YAML)' }[kind];
+        parts.push(`### Open window: ${what} ${file.path}\n${cut}${cut.length < text.length ? '\n…(truncated)' : ''}`);
+        budget -= cut.length;
+        // What the user selected is most likely what the message is about.
+        if (win.selection) {
+          const sel = win.selection.length > 3000 ? win.selection.slice(0, 3000) + '\n…(truncated)' : win.selection;
+          parts.push(`### Selected in the open window (the user is probably asking about this)\n${sel}`);
+          budget -= sel.length;
+        }
+        if (kind === 'canvas' && win.cardIds.length) {
+          try {
+            const data = JSON.parse(await this.app.vault.cachedRead(file));
+            const nodes = Array.isArray(data.nodes) ? data.nodes : [];
+            const short = shortCanvasIds(nodes);
+            const picked = win.cardIds.map((id) => nodes.find((n) => n.id === id)).filter(Boolean);
+            if (picked.length) parts.push(`### Selected on the canvas (the user is probably asking about these)\n${picked.map((n) => `- [${short.get(n.id)}] ${n.type === 'group' ? 'group ' : ''}${canvasCardLabel(n)}`).join('\n')}`);
+          } catch (_) { /* unreadable canvas */ }
+        }
+      } else if (activeRelevant && kind === 'image') {
+        parts.push(`### Open window: image ${file.path}`);
+      }
+    }
+
+    if (this.useVault) {
+      const openPath = activeRelevant ? (this.app.workspace.getActiveFile() || {}).path : null;
+      for (const h of mergeAdjacentHits(hits.filter((x) => x.path !== openPath))) {
+        if (h.text.length > budget) continue;
+        sources.push(h);
+        const label = h.kind === 'image' ? `${h.path} (image; description below)` : `${h.path}${h.heading ? ' > ' + h.heading : ''}`;
+        parts.push(`[${sources.length}] ${label}\n${h.text}`);
+        budget -= h.text.length;
+      }
+    }
+    return { context: parts.join('\n\n---\n\n'), sources, activeRelevant, openWindow: win };
+  }
+
+  async send() {
+    const typed = this.inputEl.value.trim();
+    if (!typed && !this.attachments.length) return;
+    const p = this.plugin;
+    if (!p.requireConfigured()) return;
+    if (this.researchMode && typed) { this.inputEl.value = ''; return this.research(typed); }
+    const question = typed || (this.attachments.length > 1 ? 'Describe these images.' : 'Describe this image.');
+    const allowEdits = !!p.settings.allowEdits;
+    this.inputEl.value = '';
+    const attached = this.attachments.splice(0);
+    this.renderAttachments();
+
+    const u = this.addMessage('user');
+    u.body.setText(question);
+    if (attached.length) {
+      const row = u.wrap.createDiv({ cls: 'vco-msg-images' });
+      for (const a of attached) row.createEl('img', { attr: { src: a.url, alt: a.name, title: a.name } });
+    }
+    const a = this.addMessage('assistant');
+    a.body.removeClass('markdown-rendered');
+    const status = a.body.createDiv({ cls: 'vco-pending vco-live', text: 'Searching your vault…' });
+    this.scrollDown(true);
+
+    this.abort = new AbortController();
+    this.sendBtn.setText('Stop');
+    let answer = ''; // text of the current round
+    const finalParts = []; // assistant text across rounds, for history
+    const actionLog = []; // edits made, remembered for follow-ups
+    const changedFiles = new Set();
+    let seg = null;
+    let scheduled = false;
+    let histQuestion = question;
+    const render = async () => {
+      scheduled = false;
+      if (!seg) return;
+      await this.renderAnswer(seg, hideToolMarkup(answer));
+      this.scrollDown();
+    };
+
+    try {
+      let context = '';
+      let sources = [];
+      let activeRelevant = false;
+      let openWindow = null;
+      if (this.useVault || p.settings.includeActiveNote) {
+        if (this.useVault && !p.stats().files && !allowEdits) throw new Error(p.settings.autoIndex ? 'The vault is still being indexed. Try again in a moment.' : 'The vault is not indexed yet. Run "Update index" from the command palette, or turn on "Keep index up to date automatically" in settings.');
+        if (p.stats().files || !this.useVault) ({ context, sources, activeRelevant, openWindow } = await this.buildContext(question));
+      }
+      // One numbering for this answer: context excerpts first (they're [1]..[n] in the prompt).
+      const register = new SourceRegister();
+      for (const src of sources) register.add(Object.assign({ via: 'context' }, src));
+      this.tools.citations = register;
+
+      // ---- images: attached ones, plus those in the open window ----
+      const maxImgs = Math.max(1, Number(p.settings.maxChatImages) || 4);
+      const images = [];
+      for (const a of attached) images.push({ name: a.name, b64: bytesToB64(await a.blob.arrayBuffer()), source: 'attached' });
+      // Images from the open window only when the question is about it.
+      if (p.settings.includeActiveNote && activeRelevant && images.length < maxImgs) {
+        const win = openWindow || this.getOpenWindow();
+        const file = win.file;
+        if (file && file.extension === 'md') images.push(...(await p.getNoteImages(file, maxImgs - images.length)));
+        else if (file && fileKind(file) === 'canvas') images.push(...(await p.getCanvasImages(file, maxImgs - images.length, win.cardIds)));
+        else if (file && isImageExt(file.extension)) {
+          try { images.push({ name: file.path, b64: await p.readImageB64(file), source: 'note' }); } catch (_) { /* too large */ }
+        }
+      }
+      let directImages = null;
+      let imageContext = '';
+      if (images.length) {
+        const caps = await p.getModelCaps(p.settings.chatModel);
+        const chatSees = !!(caps && caps.includes('vision'));
+        if (chatSees) {
+          directImages = images;
+        } else if (p.settings.visionModel) {
+          const parts = [];
+          for (let i = 0; i < images.length; i++) {
+            if (this.abort && this.abort.signal.aborted) throw Object.assign(new Error('stopped'), { name: 'AbortError' });
+            status.setText(`Looking at image ${i + 1} of ${images.length} with ${p.settings.visionModel}…`);
+            const img = images[i];
+            const where = img.source === 'note' ? 'from the open window' : 'attached by the user';
+            parts.push(`### Image: ${img.name} (${where})\n${await p.describeImage(img.b64, imageQuestionPrompt(question))}`);
+          }
+          imageContext = parts.join('\n\n');
+          const acts = a.body.createDiv({ cls: 'vco-actions' });
+          this.renderAction(acts, { kind: 'read', label: `Looked at ${images.length} image${images.length > 1 ? 's' : ''} with ${p.settings.visionModel}` });
+          a.body.appendChild(status);
+        } else if (attached.length) {
+          throw new Error(`"${p.settings.chatModel}" can't see images. Choose a Vision model in settings, or a chat model that supports images.`);
+        }
+        // Note images are silently skipped when no model can see them.
+      }
+
+      // Tools: reading tools always, write tools when edits are on. Native function calling when the
+      // model supports it; otherwise the model writes calls as JSON, which parseTextToolCalls picks up.
+      const chatCaps = await p.getModelCaps(p.settings.chatModel);
+      this.tools.canSeeImages = chatCaps && chatCaps.includes('vision') ? 'chat' : p.settings.visionModel ? 'vision' : false;
+      const tools = this.tools.definitions(allowEdits);
+      const toolNames = tools.map((t) => t.function.name);
+      const caps = await p.getModelCaps(p.settings.chatModel);
+      let native = p.settings.toolMode !== 'text' && !(caps && !caps.includes('tools')) && !(p.noNativeTools || new Set()).has(p.settings.chatModel);
+      const buildSystem = () => p.settings.systemPrompt +
+        toolReference(tools, { editsOn: allowEdits, disabled: allowEdits ? this.tools.disabledToolNames() : [], native }) +
+        (allowEdits ? AGENT_PROMPT : READONLY_PROMPT) +
+        (toolNames.includes('web_search') ? WEB_PROMPT : '');
+      const system = buildSystem();
+      const msgs = [{ role: 'system', content: system }];
+      const recent = Math.max(0, Number(p.settings.historyTurns) || 0);
+      msgs.push(...(recent ? this.history.slice(-recent * 2) : []));
+      const blocks = [];
+      // Conversation memory: older turns don't come along in full, but a summary of them and the
+      // ones related to this message do.
+      if (this.summary && this.summary.text) blocks.push(`Summary of our conversation before the last ${recent} exchanges:\n${this.summary.text}`);
+      const recalled = await this.recallTurns(question, recent);
+      if (recalled.length) {
+        blocks.push(`Earlier in this conversation (possibly relevant):\n\n${recalled.map((r) => r.text).join('\n\n')}`);
+        const acts = a.body.createDiv({ cls: 'vco-actions' });
+        this.renderAction(acts, { kind: 'read', label: `Remembered ${recalled.length} earlier exchange${recalled.length > 1 ? 's' : ''} related to this (${recalled.map((r) => `#${r.n}`).join(', ')})` });
+        a.body.appendChild(status);
+      }
+      if (imageContext) blocks.push(`Descriptions of the images:\n\n${imageContext}`);
+      if (context) blocks.push(`Context from my vault (cite by [number]):\n\n${context}`);
+      let ask = question;
+      if (directImages) ask += `\n\n(${directImages.length} image${directImages.length > 1 ? 's' : ''} included: ${directImages.map((i) => `${i.name}, ${i.source === 'note' ? 'from the open window' : 'attached'}`).join('; ')})`;
+      const userContent = blocks.length
+        ? `${blocks.join('\n\n---\n\n')}\n\n---\n\n${allowEdits ? 'Request' : 'Question'}: ${ask}`
+        : ask;
+      const userMsg = { role: 'user', content: userContent };
+      if (directImages) userMsg.images = directImages.map((i) => i.b64);
+      msgs.push(userMsg);
+      // Keep image info in the history so follow-up questions still make sense.
+      if (imageContext) histQuestion = `${question}\n\n(Images I shared, as described by a vision model:\n${imageContext})`;
+      else if (directImages) histQuestion = `${question}\n\n(I shared ${directImages.length} image(s): ${directImages.map((i) => i.name).join(', ')})`;
+
+      const maxFailed = Math.max(1, Number(p.settings.maxFailedCalls) || 3);
+      // The status line only says "Thinking" when the model is actually asked to think.
+      const waitText = (await p.thinkSetting(p.settings.chatModel)) ? 'Thinking…' : 'Waiting for the model…';
+      const isOllama = parseRef(p.settings.chatModel).pid === 'ollama';
+      const numCtx = Number(p.settings.numCtx) || 8192;
+      const wantsEdit = allowEdits && looksLikeEditRequest(question);
+      let nudged = false;
+      let warnedCtx = false;
+      const failures = {}; // per exact call, to warn the model about repeats
+      let failedInARow = 0;
+      let stopAfterRound = false;
+      const note = (cls, text) => { const el = a.body.createDiv({ cls: `vco-action ${cls}`, text }); this.scrollDown(); return el; };
+
+      // Ollama cuts off the *start* of a prompt that doesn't fit, and that's where the instructions and
+      // tools are. Drop old turns first, then warn if it still doesn't fit.
+      const fit = () => {
+        if (!isOllama) return;
+        const budget = Math.floor(numCtx * 0.85);
+        let dropped = 0;
+        // msgs = [system, ...older turns, this question, ...this message's tool rounds]
+        while (estimateTokens(msgs, native ? tools : null) > budget && msgs.indexOf(userMsg) > 1) {
+          msgs.splice(1, 1); dropped++;
+        }
+        const est = estimateTokens(msgs, native ? tools : null);
+        if (!warnedCtx && (dropped || est > budget)) {
+          warnedCtx = true;
+          note('vco-action-warn', est > budget
+            ? `This prompt (~${est.toLocaleString()} tokens) is larger than the model's context window (${numCtx.toLocaleString()}). Ollama will cut off the start, including the instructions and tools. Raise "Context window" in settings, turn off tool groups you don't need, or lower "Excerpts per question".`
+            : `Left out ${dropped} older message${dropped > 1 ? 's' : ''} so the prompt fits the model's context window (${numCtx.toLocaleString()} tokens).`);
+        }
+      };
+      status.setText(waitText);
+
+      for (let round = 0; ; round++) {
+        fit();
+        answer = '';
+        seg = a.body.createDiv({ cls: 'vco-seg markdown-rendered' });
+        let res;
+        const onPiece = (piece) => {
+          answer += piece;
+          status.hide();
+          if (!scheduled) { scheduled = true; window.setTimeout(render, 80); }
+        };
+        try {
+          res = await p.chat(msgs, onPiece, this.abort.signal, native ? tools : null);
+        } catch (err) {
+          // The server refuses function calling for this model: switch to JSON-in-text calls.
+          if (native && /does not support tools|tools? (are|is) not supported|tool[_ ]?(use|calling|choice)?.{0,40}not supported|unsupported.{0,20}tool/i.test(err.raw || err.message)) {
+            native = false;
+            p.noNativeTools = p.noNativeTools || new Set();
+            p.noNativeTools.add(p.settings.chatModel);
+            msgs[0] = { role: 'system', content: buildSystem() };
+            answer = '';
+            res = await p.chat(msgs, onPiece, this.abort.signal, null);
+          } else throw err;
+        }
+        answer = res.content;
+        let calls = (res.toolCalls || []).filter((c) => c && c.function && c.function.name);
+        // Tool calls written into the reply as text: run them anyway.
+        if (!calls.length && tools.length) {
+          const parsed = parseTextToolCalls(answer, toolNames);
+          if (parsed.calls.length) { calls = parsed.calls; answer = parsed.text; }
+        }
+        await render();
+        if (!answer.trim()) { seg.remove(); seg = null; }
+        const clean = answer.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
+
+        // Claimed a change without calling a tool: ask once to actually do it.
+        if (!calls.length && allowEdits && !actionLog.length && wantsEdit && claimsChange(clean)) {
+          if (!nudged) {
+            nudged = true;
+            if (seg) seg.addClass('vco-seg-retracted');
+            note('vco-action-warn', 'The model said it made a change but didn\'t use a tool, so nothing changed. Asking it to actually do it…');
+            msgs.push({ role: 'assistant', content: answer });
+            msgs.push({ role: 'user', content: NUDGE_PROMPT });
+            status.setText(waitText); status.show(); a.body.appendChild(status);
+            continue;
+          }
+          note('vco-action-error', 'Nothing was changed: the model keeps describing changes without using its tools. Try a model with better tool support, such as qwen3:8b or larger, or raise "Context window" in settings.');
+        }
+        if (!allowEdits && looksLikeEditRequest(question) && claimsChange(clean)) {
+          note('vco-action-warn', 'Editing is off, so nothing was changed. Tick "Allow edits" to let the model make changes.');
+        }
+        if (clean) finalParts.push(clean);
+
+        // OpenAI-compatible servers pair each tool result with its call by id; Ollama doesn't send ids.
+        for (const c of calls) if (!c.id) c.id = 'call_' + canvasId();
+        if (!calls.length) break;
+
+        // The model's reasoning isn't sent back: it only costs context.
+        const noThink = (t) => String(t || '').replace(/<think>[\s\S]*?(<\/think>|$)/g, '').trim();
+        if (native) msgs.push({ role: 'assistant', content: noThink(answer), tool_calls: calls });
+        else msgs.push({ role: 'assistant', content: noThink(res.content) });
+        const actionsEl = a.body.createDiv({ cls: 'vco-actions' });
+        for (const call of calls) {
+          if (this.abort && this.abort.signal.aborted) throw Object.assign(new Error('stopped'), { name: 'AbortError' });
+          const name = call.function.name;
+          const pendingEl = actionsEl.createDiv({ cls: 'vco-action vco-action-read', text: `${name}…` });
+          this.scrollDown();
+          let { result, action, images: toolImages } = await this.tools.run(name, call.function.arguments, allowEdits);
+          const failed = /^Error:/.test(result);
+          p.logToolCall({ model: p.settings.chatModel, name, args: call.function.arguments, result, ok: !failed });
+          const key = name + JSON.stringify(call.function.arguments);
+          if (failed) {
+            failures[key] = (failures[key] || 0) + 1;
+            if (failures[key] >= 2) {
+              result += '\nThis exact call has now failed twice. Do not repeat it: fix the arguments, try a different tool, or explain the problem to the user.';
+            }
+            if (++failedInARow >= maxFailed) stopAfterRound = true;
+          } else failedInARow = 0;
+          pendingEl.remove();
+          if (action) this.renderAction(actionsEl, action);
+          if (action && action.kind === 'edit') { actionLog.push(action.label); changedFiles.add(action.path || ''); }
+          if (native) msgs.push({ role: 'tool', content: result, tool_name: name, tool_call_id: call.id });
+          else msgs.push({ role: 'user', content: `Result of ${name}:\n${result}`, images: toolImages });
+          // Tool messages can't carry images on every server, so the picture follows as a user message.
+          if (native && toolImages && toolImages.length) msgs.push({ role: 'user', content: `(The image ${name} downloaded, for you to look at.)`, images: toolImages });
+        }
+        if (stopAfterRound) {
+          note('vco-action-error', `Stopped after ${failedInARow} failed tool calls in a row. See "Show recent tool calls" in the command palette for details.`);
+          break;
+        }
+        status.setText(waitText);
+        status.show();
+        a.body.appendChild(status);
+        this.scrollDown();
+      }
+      status.remove();
+
+      if (!finalParts.length && !actionLog.length) {
+        a.body.createDiv({ cls: 'vco-pending', text: '(no answer)' });
+      }
+      this.tools.citations = null;
+      const finalText = finalParts.join('\n\n');
+      const used = this.usedSources(finalText, register, [...changedFiles].filter(Boolean), activeRelevant ? openWindow : null);
+      if (used.any) this.renderSources(a.wrap, used);
+      this.linkCitations(a.body, register);
+      this.history.push({ role: 'user', content: histQuestion });
+      // Numbers restart each answer: keep the file names in the history instead.
+      let histAnswer = finalText.replace(/\[(\d{1,3})\]/g, (m, n) => { const src = register.get(Number(n)); return src ? `(${src.path || src.url})` : m; });
+      if (actionLog.length) histAnswer += `\n\n(Changes made: ${actionLog.join('; ')})`;
+      this.history.push({ role: 'assistant', content: histAnswer.trim() || '(no answer)' });
+      this.updateSummary();
+    } catch (e) {
+      status.remove();
+      if (e.name === 'AbortError') {
+        if (answer && seg) await this.renderAnswer(seg, answer, '\n\n*(stopped)*');
+        else a.body.createDiv({ cls: 'vco-pending', text: '(stopped)' });
+        if (finalParts.length || answer || actionLog.length) {
+          this.history.push({ role: 'user', content: histQuestion });
+          this.history.push({ role: 'assistant', content: (finalParts.join('\n\n') || answer) + (actionLog.length ? `\n\n(Changes made: ${actionLog.join('; ')})` : '') });
+        }
+      } else {
+        a.body.createDiv({ cls: 'vco-error', text: `Error: ${e.message}` });
+        console.error('[vault-chat]', e);
+      }
+    } finally {
+      this.tools.citations = null;
+      this.abort = null;
+      this.sendBtn.setText('Send');
+      this.scrollDown();
+    }
+  }
+
+  /* ------------------------- conversation memory ------------------------- */
+
+  /** Question/answer pair starting at history index i, as one text. */
+  pairText(i, maxAnswer = 1500) {
+    const q = String(this.history[i].content || '');
+    let ans = String((this.history[i + 1] || {}).content || '');
+    if (ans.length > maxAnswer) ans = ans.slice(0, maxAnswer) + '…';
+    return `Exchange #${i / 2 + 1}\nMe: ${q.length > 1500 ? q.slice(0, 1500) + '…' : q}\nYou: ${ans}`;
+  }
+
+  /**
+   * Older exchanges (before the `recent` ones sent in full) that relate to the new message, found by
+   * embedding each exchange once and comparing it with the message. Returns [{ n, text }], oldest first.
+   */
+  async recallTurns(question, recent) {
+    const p = this.plugin;
+    const k = Math.max(0, Number(p.settings.memoryRecallTurns) || 0);
+    if (!p.settings.memoryRecall || !k) return [];
+    const starts = [];
+    for (let i = 0; i + 1 < this.history.length; i += 2) starts.push(i);
+    const older = starts.slice(0, Math.max(0, starts.length - recent));
+    if (!older.length) return [];
+    this.turnVecs = this.turnVecs || new Map();
+    const { doc, query } = embedPrefixes(p.settings.embedModel);
+    let qv;
+    try {
+      const todo = older.filter((i) => !this.turnVecs.has(i));
+      if (todo.length) {
+        const vecs = await p.embed(todo.map((i) => doc + this.pairText(i, 1200)));
+        todo.forEach((i, j) => this.turnVecs.set(i, vecs[j]));
+      }
+      [qv] = await p.embed([query + question]);
+    } catch (e) {
+      console.warn('[vault-chat] conversation memory skipped:', e.message);
+      return [];
+    }
+    const scored = older.map((i) => ({ i, s: dot(qv, this.turnVecs.get(i)) })).sort((x, y) => y.s - x.s);
+    // The clear matches only: close to the best one and, when there are enough exchanges to tell,
+    // clearly above the typical one (an unrelated message then brings nothing back).
+    const best = scored[0].s;
+    const mid = scored.length >= 4 ? scored[Math.floor(scored.length / 2)].s + 0.04 : -Infinity;
+    const keep = scored.filter((x) => x.s >= best - 0.08 && x.s >= mid).slice(0, k);
+    return keep.sort((x, y) => x.i - y.i).map((x) => ({ n: x.i / 2 + 1, text: this.pairText(x.i) }));
+  }
+
+  /**
+   * With "Running summary" on: once two or more exchanges have dropped out of the recent ones,
+   * fold them into a short summary (one small model call, in the background).
+   */
+  async updateSummary() {
+    const p = this.plugin;
+    if (!p.settings.memorySummary || this.summarizing) return;
+    const recent = Math.max(0, Number(p.settings.historyTurns) || 0);
+    const pairs = Math.floor(this.history.length / 2);
+    const upTo = Math.max(0, pairs - recent); // exchanges no longer sent in full
+    const from = this.summary ? this.summary.upTo : 0;
+    if (upTo - from < 2) return;
+    this.summarizing = true;
+    const history = this.history;
+    try {
+      const exchanges = [];
+      for (let k = from; k < upTo; k++) exchanges.push(this.pairText(k * 2, 800));
+      const res = await p.chat([{ role: 'user', content: MEMORY_SUMMARY_PROMPT(this.summary && this.summary.text, exchanges.join('\n\n')) }], () => {}, undefined, null, { think: false });
+      const text = String(res.content || '').replace(/<think>[\s\S]*?(<\/think>|$)/g, '').trim();
+      // Skip if "New chat" was pressed meanwhile.
+      if (text && this.history === history) this.summary = { text: text.slice(0, 1500), upTo };
+    } catch (e) {
+      console.warn('[vault-chat] summary update failed:', e.message);
+    } finally {
+      this.summarizing = false;
+    }
+  }
+
+  /* ------------------------------ research ------------------------------ */
+
+  /**
+   * Deep research for small models: plan → (you edit) → per sub-question: search the vault and
+   * the web, read pages, pull out the relevant facts one source at a time → condense → report.
+   * Every model call is small and stands alone, so a 2–4B model with a 16k window can do it.
+   */
+  async research(question) {
+    const p = this.plugin;
+    const u = this.addMessage('user');
+    u.body.setText(question);
+    const a = this.addMessage('assistant');
+    a.body.removeClass('markdown-rendered');
+    const status = a.body.createDiv({ cls: 'vco-pending vco-live', text: 'Planning the research…' });
+    this.scrollDown(true);
+    // One stand-alone model call, cancelled by Stop. A fresh controller per phase: between planning
+    // and running, the Send button is free again while the plan waits for you.
+    const begin = () => {
+      this.abort = new AbortController(); this.sendBtn.setText('Stop');
+      const signal = this.abort.signal;
+      const check = () => { if (signal.aborted) throw Object.assign(new Error('stopped'), { name: 'AbortError' }); };
+      const ask = async (content, opts = {}, onPiece) => {
+        check();
+        const res = await p.chat([{ role: 'user', content }], onPiece || (() => {}), opts.signal || signal, null, opts);
+        return String(res.content || '').replace(/<think>[\s\S]*?(<\/think>|$)/g, '').trim();
+      };
+      return { ask, check };
+    };
+    const { ask } = begin();
+    const max = Math.max(2, Math.min(8, Number(p.settings.researchQuestions) || 5));
+    try {
+      // 1. Plan. Without thinking and with a cap: small models can reason for minutes about a
+      // five-line list, and on a CPU that's a long, silent wait. The plan streams in as it's written.
+      const today = new Date().toISOString().slice(0, 10);
+      const started = Date.now(); let draft = '';
+      const show = () => {
+        const secs = Math.round((Date.now() - started) / 1000);
+        const lines = parseResearchPlan(draft, max).map((x) => x.q);
+        status.setText(lines.length ? `Planning (${secs} s): ${lines.length} sub-question${lines.length > 1 ? 's' : ''} so far, latest: ${lines[lines.length - 1]}` : `Planning the research… ${secs} s${secs > 20 ? ' (the first message also loads the model)' : ''}`);
+      };
+      const tick = window.setInterval(show, 1000);
+      let planText;
+      try {
+        planText = await ask(RESEARCH_PLAN_PROMPT(question, today, max), { think: false, maxTokens: 400 }, (piece) => { draft += piece; show(); });
+      } finally { window.clearInterval(tick); }
+      let plan = parseResearchPlan(planText, max);
+      if (!plan.length) plan = [{ q: question, search: question }];
+      status.remove();
+      this.abort = null; this.sendBtn.setText('Send');
+
+      // 2. Let the user edit it.
+      const choice = await this.showResearchPlan(a, question, plan);
+      if (!choice) { a.body.createDiv({ cls: 'vco-pending', text: '(research cancelled)' }); return; }
+      const run = begin();
+      await this.runResearch(a, question, choice, run.ask, run.check);
+    } catch (e) {
+      status.remove();
+      if (e.name === 'AbortError') a.body.createDiv({ cls: 'vco-pending', text: '(stopped)' });
+      else { a.body.createDiv({ cls: 'vco-error', text: `Error: ${e.message}` }); console.error('[vault-chat] research', e); }
+    } finally {
+      this.tools.citations = null;
+      this.abort = null;
+      this.sendBtn.setText('Send');
+      this.scrollDown();
+    }
+  }
+
+  /** The plan as an editable card. Resolves { plan, web, vault } on Start, null on Cancel. */
+  showResearchPlan(a, question, plan) {
+    const p = this.plugin;
+    const box = a.body.createDiv({ cls: 'vco-plan' });
+    box.createDiv({ cls: 'vco-plan-title', text: 'Research plan' });
+    box.createDiv({ cls: 'vco-plan-hint', text: 'One sub-question per line, optionally with "| search: words". Edit, add or remove lines, then start.' });
+    const ta = box.createEl('textarea', { cls: 'vco-plan-text' });
+    ta.value = plan.map((x, i) => `${i + 1}. ${x.q}${x.search && x.search !== x.q ? ` | search: ${x.search}` : ''}`).join('\n');
+    ta.rows = Math.min(10, plan.length + 1);
+    const opts = box.createDiv({ cls: 'vco-toggles' });
+    const cb = (label, on, disabled, title) => {
+      const l = opts.createEl('label', title ? { attr: { title } } : {}); const c = l.createEl('input', { type: 'checkbox' });
+      c.checked = on && !disabled; c.disabled = !!disabled; l.appendText(' ' + label); return c;
+    };
+    const vaultCb = cb('Search vault', true, !p.stats().files, p.stats().files ? '' : 'The vault isn\'t indexed yet.');
+    const webCb = cb('Search the web', p.settings.webSearch !== false, false, 'Uses the search service from settings → Web search.');
+    const row = box.createDiv({ cls: 'vco-plan-buttons' });
+    const est = row.createSpan({ cls: 'vco-plan-est' });
+    const update = () => {
+      const n = parseResearchPlan(ta.value, 8).length;
+      const calls = n * ((webCb.checked ? Number(p.settings.researchWebPages) || 3 : 0) + (vaultCb.checked ? 1 : 0) + 1) + 1;
+      est.setText(n ? `${n} sub-question${n > 1 ? 's' : ''}, about ${calls} model calls` : 'No sub-questions');
+    };
+    ta.oninput = update; vaultCb.onchange = update; webCb.onchange = update; update();
+    const cancel = row.createEl('button', { text: 'Cancel' });
+    const start = row.createEl('button', { text: 'Start research', cls: 'mod-cta' });
+    this.scrollDown();
+    return new Promise((resolve) => {
+      cancel.onclick = () => { box.remove(); resolve(null); };
+      start.onclick = () => {
+        const edited = parseResearchPlan(ta.value, 8);
+        if (!edited.length) { new Notice('Vault chat: the plan has no sub-questions (one numbered line each).'); return; }
+        if (!vaultCb.checked && !webCb.checked) { new Notice('Vault chat: pick the vault, the web, or both.'); return; }
+        box.remove();
+        const done = a.body.createDiv({ cls: 'vco-plan-done' });
+        done.createDiv({ cls: 'vco-plan-title', text: 'Research plan' });
+        const ol = done.createEl('ol');
+        for (const x of edited) ol.createEl('li', { text: x.q });
+        resolve({ plan: edited, web: webCb.checked, vault: vaultCb.checked });
+      };
+    });
+  }
+
+  async runResearch(a, question, { plan, web, vault }, ask, check) {
+    const p = this.plugin;
+    const register = new SourceRegister();
+    this.tools.citations = null; // research numbers its own sources
+    const acts = a.body.createDiv({ cls: 'vco-actions' });
+    const status = a.body.createDiv({ cls: 'vco-pending vco-live' });
+    const step = (text) => { status.setText(text); this.scrollDown(); };
+    const done = (label, kind = 'read') => this.renderAction(acts, { kind, label });
+    const webPages = Math.max(1, Math.min(6, Number(p.settings.researchWebPages) || 3));
+    const vaultHits = Math.max(1, Math.min(10, Number(p.settings.researchVaultHits) || 4));
+    // What one extraction call may hold: most of the window, minus prompt and answer.
+    const srcChars = Math.max(3000, Math.min(24000, Math.round((Number(p.settings.numCtx) || 16384) * 0.55 * 3.5)));
+    const seenUrls = new Set();
+    const findings = [];
+    for (let i = 0; i < plan.length; i++) {
+      const sub = plan[i];
+      const tag = `${i + 1}/${plan.length}`;
+      const notes = [];
+      const extract = async (label, text, nums) => {
+        const out = await ask(RESEARCH_EXTRACT_PROMPT(sub.q, label, text.slice(0, srcChars), nums), { think: false, maxTokens: 500 });
+        if (out && !/^\W*NONE\W*$/i.test(out) && !/^\W*NONE\b/.test(out)) notes.push(out);
+      };
+      if (vault) {
+        step(`${tag} Searching your vault: ${sub.q}`);
+        const hits = await p.search(sub.q, vaultHits, { relevance: 'balanced', perNote: 2 });
+        if (hits.length) {
+          const blocks = hits.map((h) => { const n = register.add({ path: h.path, heading: h.heading, kind: h.kind, text: h.text, score: h.score, via: 'researched' }); return { n, text: `[${n}] ${h.path}${h.heading ? ' > ' + h.heading : ''}\n${h.text}` }; });
+          step(`${tag} Reading ${hits.length} excerpt${hits.length > 1 ? 's' : ''} from your vault…`);
+          await extract('excerpts from the user\'s notes', blocks.map((b) => b.text).join('\n\n'), blocks.map((b) => `[${b.n}]`).join(', '));
+          done(`${tag} Vault: ${hits.length} excerpt${hits.length > 1 ? 's' : ''} for “${sub.q}”`);
+        } else done(`${tag} Vault: nothing relevant for “${sub.q}”`);
+      }
+      if (web) {
+        step(`${tag} Searching the web: ${sub.search}`);
+        let results = []; let via = '';
+        try { ({ results, via } = await this.tools.searchWith(sub.search, false)); } catch (e) { done(`${tag} Web search failed: ${e.message}`, 'error'); }
+        results = results.filter((r) => /^https?:\/\//i.test(r.url) && !seenUrls.has(r.url));
+        done(`${tag} Searched the web for “${sub.search}”${via}: ${results.length} result${results.length === 1 ? '' : 's'}`);
+        let read = 0;
+        for (const r of results) {
+          if (read >= webPages) break;
+          check();
+          seenUrls.add(r.url);
+          let host = r.url; try { host = new URL(r.url).hostname.replace(/^www\./, ''); } catch (_) { /* keep */ }
+          step(`${tag} Reading ${host}…`);
+          let page;
+          try { page = await this.tools.fetchPage(r.url); } catch (e) { done(`${tag} Couldn't read ${host}: ${e.message}`, 'error'); continue; }
+          read++;
+          const n = register.add({ url: page.u, title: page.title || r.title, text: page.text.slice(0, 2000), via: 'researched' });
+          step(`${tag} Taking notes from ${host}…`);
+          const before = notes.length;
+          await extract(`[${n}] ${page.title || r.title} (${page.u})`, page.text, `[${n}]`);
+          done(`${tag} Read ${host}${notes.length > before ? '' : ' (nothing relevant)'}`);
+        }
+      }
+      check();
+      let text = notes.join('\n');
+      if (!text) text = '(No relevant information found.)';
+      else if (text.length > 1800) {
+        step(`${tag} Summing up: ${sub.q}`);
+        text = await ask(RESEARCH_CONDENSE_PROMPT(sub.q, text), { think: false, maxTokens: 400 });
+      }
+      findings.push(`### ${sub.q}\n${text}`);
+    }
+
+    // The report. Thinking (when the chat panel's toggle is on) is kept short by default: with all
+    // the findings in front of it, a small model can reason for many minutes. Ollama has no limit for
+    // that, so the plugin stops the reasoning at a budget and asks again without thinking, handing
+    // over what it reasoned so far.
+    step('Writing the report…');
+    const seg = a.body.createDiv({ cls: 'vco-seg markdown-rendered' });
+    let md = ''; let scheduled = false;
+    const render = async () => { scheduled = false; await this.renderAnswer(seg, md); this.scrollDown(); };
+    const schedule = () => { if (!scheduled) { scheduled = true; window.setTimeout(render, 80); } };
+    const prompt = RESEARCH_REPORT_PROMPT(question, findings.join('\n\n'));
+    const mode = p.settings.researchReportThinking || 'short';
+    const thinkingOn = mode !== 'off' && !!(await p.thinkSetting(p.settings.chatModel));
+    const BUDGET = 1800; // characters of reasoning, about 450 tokens
+    const reasoning = () => splitThinking(md).thinking.map((t) => t.text).join('\n\n');
+    let cut = false;
+    let sub = null;
+    const onPiece = (piece) => {
+      md += piece; status.hide(); schedule();
+      if (sub && !cut) {
+        const { rest } = splitThinking(md);
+        if (!rest && reasoning().length > BUDGET) { cut = true; sub.abort(); }
+      }
+    };
+    let report;
+    if (!thinkingOn) report = await ask(prompt, { think: false }, onPiece);
+    else if (mode === 'full') report = await ask(prompt, {}, onPiece);
+    else {
+      sub = new AbortController();
+      const parent = this.abort && this.abort.signal;
+      if (parent) parent.addEventListener('abort', () => sub.abort(), { once: true });
+      try {
+        report = await ask(prompt, { think: true, signal: sub.signal }, onPiece);
+      } catch (e) {
+        if (!cut || (parent && parent.aborted)) throw e;
+      }
+      if (cut) {
+        const notes = reasoning();
+        md = `<think>${notes}\n\n(Thinking cut short here to save time.)</think>`;
+        await render();
+        step('Writing the report…');
+        report = await ask(`${prompt}\n\nYour notes from thinking about this report so far (use them; don't repeat them):\n${notes}`, { think: false }, (piece) => { md += piece; status.hide(); schedule(); });
+      }
+    }
+    const thought = reasoning();
+    md = (thought ? `<think>${thought}</think>` : '') + report;
+    await render();
+    status.remove();
+
+    const used = this.usedSources(report, register, [], null);
+    if (used.any) this.renderSources(a.wrap, used);
+    this.linkCitations(a.body, register);
+    this.history.push({ role: 'user', content: `(Research request) ${question}` });
+    this.history.push({ role: 'assistant', content: report.replace(/\[(\d{1,3})\]/g, (m, n) => { const src = register.get(Number(n)); return src ? `(${src.path || src.url})` : m; }) });
+
+    // Save as note: the report with a numbered source list.
+    const bar = a.wrap.createDiv({ cls: 'vco-msg-footer' });
+    const save = bar.createEl('button', { cls: 'clickable-icon vco-action-btn' });
+    try { setIcon(save.createSpan({ cls: 'vco-action-btn-icon' }), 'save'); } catch (_) { /* text only */ }
+    const saveText = save.createSpan({ cls: 'vco-action-btn-text', text: 'Save as note' });
+    save.onclick = async () => {
+      save.disabled = true;
+      try {
+        const f = await this.saveResearchNote(question, report, register);
+        saveText.setText('Saved'); new Notice(`Vault chat: saved ${f.path}`);
+        this.app.workspace.openLinkText(f.path, '', true);
+      } catch (e) { save.disabled = false; new Notice(`Vault chat: couldn't save: ${e.message}`); }
+    };
+  }
+
+  async saveResearchNote(question, report, register) {
+    const folder = normalizePath(String(this.plugin.settings.researchFolder || 'Research').trim() || 'Research');
+    const name = question.replace(/[\\/:*?"<>|#^[\]]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80) || 'Research';
+    let path = normalizePath(`${folder}/${name}.md`);
+    for (let i = 2; this.app.vault.getAbstractFileByPath(path); i++) path = normalizePath(`${folder}/${name} ${i}.md`);
+    if (!this.app.vault.getAbstractFileByPath(folder)) await this.app.vault.createFolder(folder).catch(() => {});
+    const cited = new Set(citedNumbers(report));
+    const lines = register.items.map((src, i) => ({ src, n: i + 1 })).filter((x) => cited.has(x.n))
+      .map(({ src, n }) => `${n}. ${src.url ? `[${(src.title || src.url).replace(/[[\]]/g, '')}](${src.url})` : `[[${src.path.replace(/\.md$/, '')}${src.heading && (src.kind || 'note') === 'note' ? '#' + src.heading.split(' > ').pop() : ''}]]`}`);
+    const body = `---\ntype: research\ncreated: ${new Date().toISOString().slice(0, 10)}\nquestion: ${JSON.stringify(question)}\n---\n\n${report}\n\n## Sources\n${lines.join('\n') || '(none cited)'}\n`;
+    return this.app.vault.create(path, body);
+  }
+
+  /**
+   * What this answer actually drew on: sources it cites, files the model read or changed with
+   * tools, and the open window. Excerpts that were provided but not used are kept apart.
+   */
+  usedSources(answer, register, changed, openWindow) {
+    const cited = citedNumbers(answer).filter((n) => register.get(n));
+    const guessed = cited.length ? [] : likelyUsed(answer, register);
+    const shown = new Set([...cited, ...guessed]);
+    const read = register.items.map((x, i) => i + 1).filter((n) => ['read', 'webpage', 'image'].includes(register.get(n).via) && !shown.has(n));
+    const notUsed = register.items.map((x, i) => i + 1).filter((n) => !shown.has(n) && !read.includes(n));
+    const win = openWindow && openWindow.file ? openWindow.file.path : null;
+    return {
+      register, cited, guessed, read, changed, notUsed, openWindow: win,
+      any: cited.length + guessed.length + read.length + changed.length + (win ? 1 : 0) + notUsed.length > 0,
+      count: cited.length + guessed.length + read.length + changed.length + (win ? 1 : 0),
+    };
+  }
+
+  openSource(src, evt) {
+    if (src.url) { window.open(src.url); return; }
+    const kind = src.kind || 'note';
+    const section = src.heading ? src.heading.split(' > ').pop() : '';
+    const page = kind === 'pdf' && /^Page (\d+)$/.exec(section);
+    let target = src.path;
+    if (kind === 'note' && section) target = `${src.path}#${section}`;
+    if (page) target = `${src.path}#page=${page[1]}`;
+    this.app.workspace.openLinkText(target, '', !!(evt && (evt.ctrlKey || evt.metaKey)));
+  }
+
+  sourceLabel(src) {
+    if (src.url) {
+      let host = src.url; try { host = new URL(src.url).hostname.replace(/^www\./, ''); } catch (_) { /* keep */ }
+      return '🌐 ' + (src.title && src.title !== src.url ? `${src.title} · ${host}` : host);
+    }
+    const kind = src.kind || 'note';
+    const section = src.heading ? src.heading.split(' > ').pop() : '';
+    const icon = { image: '🖼 ', canvas: '▦ ', pdf: '📄 ', base: '▤ ' }[kind] || '';
+    return icon + src.path.replace(/\.md$/, '') + (section && kind !== 'image' ? ' › ' + section : '');
+  }
+
+  /** Turn [n] in the rendered answer into links to that source. */
+  linkCitations(root, register) {
+    if (typeof document === 'undefined' || !document.createTreeWalker || !root || !root.nodeType) return;
+    const walker = document.createTreeWalker(root, 4 /* text */);
+    const nodes = [];
+    while (walker.nextNode()) if (/\[\d{1,3}\]/.test(walker.currentNode.nodeValue) && !walker.currentNode.parentElement.closest('code, pre, a')) nodes.push(walker.currentNode);
+    for (const t of nodes) {
+      const frag = document.createDocumentFragment();
+      let last = 0;
+      t.nodeValue.replace(/\[(\d{1,3})\]/g, (m, n, at) => {
+        const src = register.get(Number(n));
+        frag.append(t.nodeValue.slice(last, at));
+        if (src) {
+          const a = document.createElement('a');
+          a.className = 'vco-cite';
+          a.textContent = m;
+          a.title = this.sourceLabel(src);
+          a.onclick = (evt) => { evt.preventDefault(); this.openSource(src, evt); };
+          frag.append(a);
+        } else frag.append(m);
+        last = at + m.length;
+        return m;
+      });
+      frag.append(t.nodeValue.slice(last));
+      t.replaceWith(frag);
+    }
+  }
+
+  renderAction(container, action) {
+    const icons = { read: 'search', edit: 'pencil', rejected: 'x-circle', error: 'alert-triangle' };
+    const row = container.createDiv({ cls: `vco-action vco-action-${action.kind}` });
+    const icon = row.createSpan({ cls: 'vco-action-icon' });
+    try { setIcon(icon, icons[action.kind] || 'dot'); } catch (_) { /* ignore */ }
+    row.createSpan({ cls: 'vco-action-label', text: action.label });
+    if (action.image) {
+      const img = row.createEl('img', { cls: 'vco-action-thumb', attr: { src: `data:${mimeFromB64(action.image)};base64,${action.image}`, alt: '' } });
+      img.onclick = () => img.toggleClass('vco-action-thumb-big', !img.hasClass('vco-action-thumb-big'));
+    }
+    const btn = (icon, label) => {
+      const b = row.createEl('button', { cls: 'clickable-icon vco-action-btn', attr: { 'aria-label': label } });
+      const i = b.createSpan({ cls: 'vco-action-btn-icon' });
+      try { setIcon(i, icon); } catch (_) { /* text only */ }
+      b.createSpan({ cls: 'vco-action-btn-text', text: label });
+      return b;
+    };
+    if (action.path && action.kind === 'edit') {
+      const open = btn('external-link', 'Open');
+      open.onclick = () => this.app.workspace.openLinkText(action.path, '', false);
+    }
+    if (action.undo) {
+      const undo = btn('undo-2', 'Undo');
+      undo.onclick = async () => {
+        undo.disabled = true;
+        try {
+          await action.undo();
+          row.addClass('vco-undone');
+          undo.querySelector('.vco-action-btn-text').setText('Undone');
+          this.history.push({ role: 'user', content: `(I undid this change: ${action.label})` });
+          this.history.push({ role: 'assistant', content: 'Understood, that change was reverted.' });
+        } catch (err) {
+          undo.disabled = false;
+          new Notice(`Undo failed: ${err.message}`);
+        }
+      };
+    }
+  }
+
+  renderSources(wrap, used) {
+    const det = wrap.createEl('details', { cls: 'vco-sources' });
+    det.createEl('summary', { text: used.count ? `Sources (${used.count})` : 'Sources: none used' });
+    const reg = used.register;
+    const item = (list, src, n, note) => {
+      const li = list.createEl('li');
+      if (n) li.createSpan({ cls: 'vco-cite-num', text: `[${n}] ` });
+      const link = li.createEl('a', { cls: 'vco-source-link', text: this.sourceLabel(src) });
+      link.onclick = (evt) => { evt.preventDefault(); this.openSource(src, evt); };
+      if (note) li.createSpan({ cls: 'vco-score', text: ` ${note}` });
+    };
+    const section = (title, entries) => {
+      if (!entries.length) return;
+      det.createDiv({ cls: 'vco-sources-title', text: title });
+      const ul = det.createEl('ul');
+      for (const e of entries) item(ul, e.src, e.n, e.note);
+    };
+    section('Cited in the answer', used.cited.map((n) => ({ src: reg.get(n), n, note: { search: '(found by search)', read: '(read by the model)', web: '(web search)', webpage: '(web page read by the model)', image: '(image viewed by the model)' }[reg.get(n).via] || '' })));
+    section('Probably used (the answer has no citations)', used.guessed.map((n) => ({ src: reg.get(n), n, note: '(matched by wording)' })));
+    section('Read by the model', used.read.map((n) => ({ src: reg.get(n), n })));
+    section('Changed', used.changed.map((path) => ({ src: { path, kind: fileKind({ extension: path.split('.').pop() }) || 'note' } })));
+    if (used.openWindow && !reg.items.some((x) => x.path === used.openWindow)) section('Open window', [{ src: { path: used.openWindow, kind: fileKind({ extension: used.openWindow.split('.').pop() }) || 'note' } }]);
+    if (used.notUsed.length) {
+      const more = det.createEl('details', { cls: 'vco-sources-more' });
+      more.createEl('summary', { text: `Also provided, not used (${used.notUsed.length})` });
+      const ul = more.createEl('ul');
+      for (const n of used.notUsed) item(ul, reg.get(n), n, reg.get(n).score != null ? `${(reg.get(n).score * 100).toFixed(0)}%` : '');
+    }
+  }
+}

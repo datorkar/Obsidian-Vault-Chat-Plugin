@@ -1,0 +1,1063 @@
+import { Notice, Platform, Plugin, TFile, normalizePath, requestUrl } from 'obsidian';
+import { canvasToText } from './canvas.js';
+import { ChatView } from './chat-view.js';
+import { DEFAULT_SETTINGS, DEFAULT_SYSTEM_PROMPT, EMBED_BATCH, INDEX_VERSION, OLD_DEFAULT_PROMPTS, VIEW_TYPE } from './constants.js';
+import { IMAGE_INDEX_PROMPT, isImageExt } from './helpers.js';
+import { NAME_ONLY, b64ToF32, bytesToB64, chunkMarkdown, dot, embedPrefixes, embedTextFor, extractPdfText, f32ToB64, fileKind, normalizeVec, pdfHasText, pdfPagesToMarkdown, propertiesChunk } from './indexing.js';
+import { OllamaSetupModal } from './installer.js';
+import { ToolListModal, ToolLogModal } from './modals.js';
+import { OllamaProvider, OpenAIProvider, guessCaps, makeRef, parseRef } from './providers.js';
+import { VaultChatSettingTab } from './settings.js';
+import { SEARX_LIST_URL, WEB_UA, browserHeaders, parseSearxHtml, rankSearxInstances, withTimeout } from './web.js';
+
+/* ------------------------------ plugin ----------------------------- */
+
+export class VaultChatPlugin extends Plugin {
+  async onload() {
+    await this.loadSettings();
+    this.index = { version: INDEX_VERSION, embedModel: this.settings.embedModel, files: {}, imageDescs: {} };
+    this.flat = null; // cached flat array of chunks for search
+    this.indexing = false;
+    this.pendingPaths = new Set();
+    this.pendingTimer = null;
+
+    this.statusEl = this.addStatusBarItem();
+    this.statusEl.addClass('vco-status');
+
+    this.registerView(VIEW_TYPE, (leaf) => new ChatView(leaf, this));
+    this.addRibbonIcon('message-square', 'Open vault chat', () => this.activateView());
+
+    this.addCommand({ id: 'open-chat', name: 'Open chat', callback: () => this.activateView() });
+    if (Platform && Platform.isDesktopApp) this.addCommand({ id: 'install-ollama', name: 'Install Ollama and models', callback: () => new OllamaSetupModal(this.app, this).open() });
+    this.addCommand({ id: 'update-index', name: 'Update index (changed notes only)', callback: () => this.buildIndex({ full: false }) });
+    this.addCommand({ id: 'rebuild-index', name: 'Rebuild index from scratch', callback: () => this.buildIndex({ full: true }) });
+    this.addCommand({ id: 'show-tools', name: 'Show the tools the model can use', callback: () => new ToolListModal(this.app, this).open() });
+    this.addCommand({ id: 'show-tool-log', name: 'Show recent tool calls', callback: () => new ToolLogModal(this.app, this).open() });
+
+    this.addSettingTab(new VaultChatSettingTab(this.app, this));
+
+    this.app.workspace.onLayoutReady(async () => {
+      await this.loadIndex();
+      this.registerVaultEvents();
+      if (!this.isConfigured()) {
+        this.setStatus('Vault chat: setup needed');
+        new Notice('Vault chat needs setup: connect to Ollama and choose your models in the plugin settings.', 10000);
+        return;
+      }
+      if (this.settings.autoIndex) this.buildIndex({ full: false, quiet: true });
+    });
+  }
+
+  /* ------------------------------ setup ------------------------------ */
+
+  isConfigured() {
+    const s = this.settings;
+    return !!(s.setupComplete && s.chatModel && s.embedModel);
+  }
+
+  missingSetup() {
+    const s = this.settings;
+    const out = [];
+    if (!this.providers().some((p) => p.usable)) out.push('enter the address of Ollama or another model server');
+    if (!s.chatModel) out.push('choose a chat model');
+    if (!s.embedModel) out.push('choose an embedding model');
+    for (const [ref, role] of [[s.chatModel, 'chat'], [s.embedModel, 'embedding']]) {
+      if (!ref) continue;
+      const prov = this.getProvider(parseRef(ref).pid);
+      if (!prov) out.push(`choose a new ${role} model (its provider was removed)`);
+      else if (!prov.usable) out.push(`enter the ${prov.name} URL for the ${role} model, or choose another`);
+    }
+    if (!out.length && !s.setupComplete) out.push('check that the chosen models are available');
+    return out;
+  }
+
+  /** Keep the last 100 tool calls, to see what went wrong ("Show recent tool calls"). */
+  logToolCall(entry) {
+    this.toolLog = this.toolLog || [];
+    let args = entry.args;
+    try { if (typeof args === 'string') args = JSON.parse(args); } catch (_) { /* keep as text */ }
+    this.toolLog.push(Object.assign({ time: new Date() }, entry, { args, result: String(entry.result || '').slice(0, 600) }));
+    if (this.toolLog.length > 100) this.toolLog.shift();
+  }
+
+  /* ---------------------------- providers ---------------------------- */
+
+  providers() {
+    const key = JSON.stringify([this.settings.ollamaUrl, this.settings.openaiEndpoints]);
+    if (this._providersKey !== key) {
+      const keep = this._providers && this._providers.find((p) => p.id === 'ollama');
+      const ollama = new OllamaProvider(this);
+      if (keep && keep.base === ollama.base) /** @type {any} */ (ollama).capsCache = /** @type {any} */ (keep).capsCache;
+      this._providers = [ollama, ...this.settings.openaiEndpoints.map((ep) => new OpenAIProvider(this, ep))];
+      this._providersKey = key;
+    }
+    return this._providers;
+  }
+
+  getProvider(pid) { return this.providers().find((p) => p.id === pid) || null; }
+
+  /** Provider + model name for a ref, or throws a readable error. */
+  resolveRef(ref, role) {
+    const { pid, model } = parseRef(ref);
+    const prov = this.getProvider(pid);
+    if (!model) throw new Error(`No ${role} model is selected in settings.`);
+    if (!prov) throw new Error(`The provider for the ${role} model "${model}" was removed. Choose another model in settings.`);
+    if (!prov.usable) throw new Error(`${prov.name} has no URL set, so the ${role} model "${model}" can't be used.`);
+    return { prov, model };
+  }
+
+  isCloudRef(ref) {
+    const prov = this.getProvider(parseRef(ref).pid);
+    return !!(prov && prov.cloud);
+  }
+
+  modelLabel(ref) {
+    if (!ref) return '';
+    const { pid, model } = parseRef(ref);
+    const prov = this.getProvider(pid);
+    return `${model}${prov && prov.cloud ? ' 🌐' : ''}`;
+  }
+
+  /**
+   * Load models from every usable provider. Result: this.availableModels = [{ ref, pid, provider,
+   * name, label, caps, size, cloud }] and this.providerStatus = { pid: { ok, count, error } }.
+   * Providers without a URL are skipped.
+   */
+  async refreshModels() {
+    const all = [];
+    const status = {};
+    await Promise.all(this.providers().map(async (prov) => {
+      if (!prov.usable) { status[prov.id] = { ok: false, skipped: true }; return; }
+      try {
+        const list = await prov.listModels();
+        for (const m of list) {
+          all.push({ ref: makeRef(prov.id, m.name), pid: prov.id, provider: prov.name, name: m.name, label: m.label || m.name, caps: m.caps || [], size: m.size || 0, cloud: !!prov.cloud });
+        }
+        status[prov.id] = { ok: true, count: list.length, warning: /** @type {any} */ (list).partialError || null };
+      } catch (e) {
+        const where = prov.base ? ` at ${prov.base}` : '';
+        const hint = prov instanceof OllamaProvider ? ' Is Ollama running and reachable from this device?' : ' Check the URL and your internet connection.';
+        status[prov.id] = { ok: false, error: e.status ? e.message : `Could not reach ${prov.name}${where}: ${e.message}.${hint}` };
+      }
+    }));
+    const order = new Map(this.providers().map((p, i) => [p.id, i]));
+    all.sort((a, b) => (order.get(a.pid) - order.get(b.pid)) || a.name.localeCompare(b.name));
+    this.availableModels = all;
+    this.providerStatus = status;
+    return all;
+  }
+
+  /** Embedding models on remote (non-local) servers only when the user allowed it. */
+  embedAllowed(ref) {
+    return this.settings.allowCloudEmbeddings || !this.isCloudRef(ref);
+  }
+
+  /** Returns true if configured; otherwise tells the user and opens settings. */
+  requireConfigured() {
+    if (this.isConfigured()) return true;
+    new Notice(`Vault chat isn't set up yet: ${this.missingSetup().join(', ')}.`, 8000);
+    this.openSettings();
+    return false;
+  }
+
+  openSettings() {
+    try {
+      const setting = /** @type {any} */ (this.app).setting;
+      setting.open();
+      setting.openTabById(this.manifest.id);
+    } catch (_) {
+      new Notice('Open Settings → Vault Chat to finish setup.');
+    }
+  }
+
+  refreshViews() {
+    for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE)) {
+      const v = /** @type {any} */ (leaf.view);
+      if (v && v.refreshStats) v.refreshStats();
+      if (v && v.onSetupChanged) v.onSetupChanged();
+    }
+  }
+
+  onunload() {
+    if (this.pendingTimer) window.clearTimeout(this.pendingTimer);
+    if (this.saveTimer) { window.clearTimeout(this.saveTimer); this.saveIndex().catch(() => {}); }
+  }
+
+  /**
+   * Save the index soon. Saving writes the whole index, which in a large vault takes a moment and
+   * briefly holds up Obsidian, so updates while you type are saved at most every 30 seconds.
+   */
+  saveIndexSoon() {
+    if (this.saveTimer) return;
+    this.saveTimer = window.setTimeout(async () => {
+      this.saveTimer = null;
+      if (this.indexing) { this.saveIndexSoon(); return; }
+      try { await this.saveIndex(); } catch (e) { console.warn('[vault-chat] saving the index failed', e); }
+    }, 30000);
+  }
+
+  async loadSettings() {
+    /** @type {import('./constants.js').VaultChatSettings} */
+    this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+    this.settings.openaiEndpoints = (Array.isArray(this.settings.openaiEndpoints) ? this.settings.openaiEndpoints : []).map((e) => Object.assign({}, e));
+    this.settings.toolGroups = Object.assign({}, DEFAULT_SETTINGS.toolGroups, this.settings.toolGroups || {});
+    if (OLD_DEFAULT_PROMPTS.includes(this.settings.systemPrompt)) this.settings.systemPrompt = DEFAULT_SYSTEM_PROMPT;
+    // 8192 was the old default context window; 16k leaves room for the tools. Done once.
+    if (!this.settings.ctxMigrated) {
+      if (Number(this.settings.numCtx) === 8192) this.settings.numCtx = 16384;
+      this.settings.ctxMigrated = true;
+      await this.saveSettings();
+    }
+    // Claude API support was removed: don't keep an old key lying around in data.json.
+    if (!this.settings.memoryMigrated) {
+      // Before conversation memory, 6 full turns was the default; with recall, 3 is enough.
+      if (this.settings.historyTurns === 6) this.settings.historyTurns = 3;
+      this.settings.memoryMigrated = true;
+      await this.saveSettings();
+    }
+    if (!this.settings.ddgDefaultRestored) {
+      // 1.20 switched everyone to public SearXNG; its results were often poor, so DuckDuckGo is the
+      // default again. Move those installs back once (public SearXNG stays available in settings).
+      if (this.settings.webProvider === 'searxng-public') this.settings.webProvider = 'duckduckgo';
+      this.settings.ddgDefaultRestored = true;
+      await this.saveSettings();
+    }
+    if ('anthropicKey' in this.settings || 'maxOutputTokens' in this.settings || 'maxToolRounds' in this.settings) {
+      delete this.settings.anthropicKey;
+      delete this.settings.maxOutputTokens;
+      delete this.settings.maxToolRounds;
+      await this.saveSettings();
+    }
+  }
+
+  async saveSettings() {
+    await this.saveData(this.settings);
+  }
+
+  get indexPath() {
+    return normalizePath(`${this.manifest.dir}/index.json`);
+  }
+
+  async activateView() {
+    const { workspace } = this.app;
+    let leaf = workspace.getLeavesOfType(VIEW_TYPE)[0];
+    if (!leaf) {
+      leaf = workspace.getRightLeaf(false);
+      await leaf.setViewState({ type: VIEW_TYPE, active: true });
+    }
+    workspace.revealLeaf(leaf);
+  }
+
+  setStatus(text) {
+    this.statusEl.setText(text);
+    for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE)) {
+      const view = /** @type {any} */ (leaf.view);
+      if (view && view.refreshStats) view.refreshStats();
+    }
+  }
+
+  stats() {
+    const c = { notes: 0, canvases: 0, pdfs: 0, images: 0, chunks: 0, scannedPdfs: 0 };
+    for (const f of Object.values(this.index.files)) {
+      const k = f.kind || 'note';
+      if (k === 'image') c.images++;
+      else if (k === 'canvas') c.canvases++;
+      else if (k === 'pdf') { if (f.noText) c.scannedPdfs++; else c.pdfs++; }
+      else c.notes++;
+      c.chunks += f.chunks.length;
+    }
+    c.files = c.notes + c.canvases + c.pdfs + c.images; // scanned PDFs have nothing searchable
+    return c;
+  }
+
+  /** "12 notes, 2 canvases, 3 PDFs" — leaves out kinds with zero. */
+  /** @param {{ notes: number, canvases: number, pdfs: number, images: number, [k: string]: any }} [s] */
+  countsText(s = this.stats()) {
+    const parts = [`${s.notes} notes`];
+    if (s.canvases) parts.push(`${s.canvases} canvas${s.canvases > 1 ? 'es' : ''}`);
+    if (s.pdfs) parts.push(`${s.pdfs} PDF${s.pdfs > 1 ? 's' : ''}`);
+    if (s.images) parts.push(`${s.images} images`);
+    return parts.join(', ');
+  }
+
+  statusLine() {
+    return `Vault chat: ${this.countsText()} indexed`;
+  }
+
+  imagesEnabled() {
+    return !!(this.settings.indexImages && this.settings.visionModel);
+  }
+
+  isIndexable(file) {
+    if (!(file instanceof TFile) || this.isExcluded(file.path)) return false;
+    const kind = fileKind(file);
+    if (kind === 'note') return true;
+    if (kind === 'canvas') return !!this.settings.indexCanvases;
+    if (kind === 'pdf') return this.isIndexablePdf(file);
+    if (kind === 'image') return this.imagesEnabled() && this.isIndexableImage(file);
+    return false;
+  }
+
+  isIndexablePdf(file) {
+    const maxMB = Number(this.settings.maxPdfMB) || 50;
+    return !!this.settings.indexPdfs && !this.isExcluded(file.path) && !(file.stat && file.stat.size > maxMB * 1e6);
+  }
+
+  /** Readable text of a note, canvas or PDF (for indexing, chat context and tools). */
+  /**
+   * @param {any} file
+   * @param {{ ids?: boolean, maxChars?: number }} [opts]
+   */
+  async readAsText(file, { ids = false, maxChars } = {}) {
+    const kind = fileKind(file);
+    if (kind === 'note') return this.app.vault.cachedRead(file);
+    if (kind === 'canvas') {
+      const t = canvasToText(await this.app.vault.cachedRead(file), { ids });
+      if (t === null) throw new Error(`${file.path} is not a valid canvas file.`);
+      return t || '(empty canvas)';
+    }
+    if (kind === 'pdf') {
+      const maxMB = Number(this.settings.maxPdfMB) || 50;
+      if (file.stat && file.stat.size > maxMB * 1e6) throw new Error(`${file.path} is larger than ${maxMB} MB.`);
+      const { pages } = await extractPdfText(await this.app.vault.readBinary(file), { maxChars });
+      if (!pdfHasText(pages)) return '';
+      return pdfPagesToMarkdown(pages);
+    }
+    if (kind === 'base') return this.app.vault.cachedRead(file);
+    throw new Error(`${file.path} is not a note, canvas, base or PDF.`);
+  }
+
+  /** Image files are indexed only if they're a supported type and within the size limit. */
+  isIndexableImage(file) {
+    const maxMB = Number(this.settings.maxImageMB) || 10;
+    return isImageExt(file.extension) && !this.isExcluded(file.path) && !(file.stat && file.stat.size > maxMB * 1e6);
+  }
+
+  isExcluded(path) {
+    const prefixes = this.settings.excludedFolders
+      .split(/[\n,]/).map((s) => s.trim().replace(/^\/+|\/+$/g, '')).filter(Boolean);
+    return prefixes.some((p) => path === p || path.startsWith(p + '/'));
+  }
+
+  /* ---------------------------- index I/O ---------------------------- */
+
+  async loadIndex() {
+    try {
+      const adapter = this.app.vault.adapter;
+      if (!(await adapter.exists(this.indexPath))) return;
+      const raw = JSON.parse(await adapter.read(this.indexPath));
+      if (raw.version !== INDEX_VERSION) return;
+      const files = {};
+      for (const [path, f] of Object.entries(raw.files || {})) {
+        files[path] = {
+          mtime: f.mtime,
+          kind: f.kind || 'note',
+          noText: !!f.noText,
+          quick: !!f.quick,
+          chunks: f.chunks.map((c) => ({ heading: c.heading, text: c.text, vec: b64ToF32(c.vec), b64: c.vec })),
+        };
+      }
+      this.index = { version: INDEX_VERSION, embedModel: raw.embedModel, files, imageDescs: raw.imageDescs || {} };
+      this.flat = null;
+      const s = this.stats();
+      this.setStatus(this.statusLine());
+    } catch (e) {
+      console.error('[vault-chat] failed to load index', e);
+      new Notice('Vault chat: could not load the saved index, it will be rebuilt.');
+    }
+  }
+
+  async saveIndex() {
+    if (this.saveTimer) { window.clearTimeout(this.saveTimer); this.saveTimer = null; }
+    const files = {};
+    for (const [path, f] of Object.entries(this.index.files)) {
+      files[path] = {
+        mtime: f.mtime,
+        kind: f.kind || 'note',
+        noText: f.noText || undefined,
+        quick: f.quick || undefined,
+        chunks: f.chunks.map((c) => ({ heading: c.heading, text: c.text, vec: c.b64 || (c.b64 = f32ToB64(c.vec)) })),
+      };
+    }
+    const data = JSON.stringify({
+      version: INDEX_VERSION, embedModel: this.index.embedModel, files, imageDescs: this.index.imageDescs || {},
+    });
+    await this.app.vault.adapter.write(this.indexPath, data);
+  }
+
+  /* ------------------------------ models ----------------------------- */
+
+  async embed(texts) {
+    const ref = this.settings.embedModel;
+    if (!this.embedAllowed(ref)) {
+      throw new Error(`"${parseRef(ref).model}" runs on a remote server, but remote embedding models are turned off in settings. Choose a local embedding model or allow remote ones.`);
+    }
+    const { prov, model } = this.resolveRef(ref, 'embedding');
+    const vecs = await prov.embed(model, texts);
+    return vecs.map(normalizeVec);
+  }
+
+  /**
+   * Streams a chat completion with the chosen chat model; calls onToken(text) per piece.
+   * Returns { content, toolCalls }.
+   */
+  /**
+   * @param {any[]} messages
+   * @param {(t: string) => void} onToken
+   * @param {AbortSignal} signal
+   * @param {any[]} tools
+   * @param {{ think?: any, maxTokens?: number }} [opts]
+   */
+  async chat(messages, onToken, signal, tools, { think, maxTokens } = {}) {
+    const { prov, model } = this.resolveRef(this.settings.chatModel, 'chat');
+    const t = think === undefined ? await this.thinkSetting(this.settings.chatModel) : ((await this.supportsThinking(this.settings.chatModel)) ? !!think : undefined);
+    return prov.chat(model, messages, { onToken, signal, tools, temperature: this.settings.temperature, think: t, maxTokens });
+  }
+
+  /* ------------------------------ vision ----------------------------- */
+
+  async supportsThinking(ref) {
+    const caps = await this.getModelCaps(ref);
+    return !!(caps && caps.includes('thinking'));
+  }
+
+  /** true/false for models that can think (the chat toggle), undefined for others (nothing sent). */
+  async thinkSetting(ref) {
+    return (await this.supportsThinking(ref)) ? !!this.settings.thinking : undefined;
+  }
+
+  /** Capabilities of a model ref (e.g. ['completion','tools','vision']), or null if unknown. */
+  async getModelCaps(ref) {
+    if (!ref) return null;
+    const known = (this.availableModels || []).find((m) => m.ref === ref);
+    if (known) return known.caps;
+    const { pid, model } = parseRef(ref);
+    const prov = this.getProvider(pid);
+    if (!prov) return null;
+    if (prov instanceof OllamaProvider) return prov.caps(model);
+    return guessCaps(model);
+  }
+
+  async readImageB64(file) {
+    const maxMB = Number(this.settings.maxImageMB) || 10;
+    if (file.stat && file.stat.size > maxMB * 1e6) throw new Error(`${file.name} is larger than ${maxMB} MB`);
+    return bytesToB64(await this.app.vault.readBinary(file));
+  }
+
+  /** Ask the vision model about one image. */
+  async describeImage(b64, prompt) {
+    const ref = this.settings.visionModel;
+    if (!ref) throw new Error('No vision model is selected in settings.');
+    const model = parseRef(ref).model;
+    const unsuitable = () => Object.assign(new Error(
+      `"${model}" is an embedding model, so it can't look at images. In settings → Images, choose a vision model ` +
+      'that can chat, such as gemma3, qwen2.5vl or llama3.2-vision. (Your embedding model stays as it is: it indexes ' +
+      'the descriptions the vision model writes.)'), { fatal: true });
+    const caps = await this.getModelCaps(ref);
+    if (caps && (!caps.includes('completion') || !caps.includes('vision'))) {
+      if (!caps.includes('completion')) throw unsuitable();
+      throw Object.assign(new Error(`"${model}" can't see images. Choose a vision model in settings → Images.`), { fatal: true });
+    }
+    let res;
+    try {
+      const { prov, model: name } = this.resolveRef(ref, 'vision');
+      // Describing an image doesn't need reasoning: keep it fast.
+      const think = (await this.supportsThinking(ref)) ? false : undefined;
+      res = await prov.chat(name, [{ role: 'user', content: prompt, images: [b64] }], { temperature: 0.1, stream: false, think });
+    } catch (e) {
+      if (/does not support (chat|generate)/i.test(e.raw || e.message)) throw unsuitable();
+      if (/isn't set up|was removed|No vision model/.test(e.message)) throw Object.assign(e, { fatal: true });
+      if (e.status === 401 || e.status === 403) throw Object.assign(e, { fatal: true });
+      throw new Error(`Vision model failed: ${e.message}`);
+    }
+    const text = String(res.content || '').replace(/<think>[\s\S]*?<\/think>/g, '').trim();
+    if (!text) throw new Error('Vision model returned an empty description.');
+    return text;
+  }
+
+  /** Images embedded in a note (![[...]] or ![](...)), as { name, b64, source }. */
+  async getNoteImages(file, max) {
+    const cache = this.app.metadataCache.getFileCache(file);
+    const out = [];
+    const seen = new Set();
+    for (const e of (cache && cache.embeds) || []) {
+      if (out.length >= max) break;
+      const link = String(e.link || '').split('#')[0].split('|')[0];
+      const target = this.app.metadataCache.getFirstLinkpathDest(link, file.path);
+      if (!(target instanceof TFile) || !isImageExt(target.extension) || seen.has(target.path)) continue;
+      seen.add(target.path);
+      try { out.push({ name: target.path, b64: await this.readImageB64(target), source: 'note' }); } catch (err) { console.warn('[vault-chat]', err.message); }
+    }
+    return out;
+  }
+
+  /** Image file cards on a canvas, as { name, b64, source }. */
+  async getCanvasImages(file, max, onlyIds = []) {
+    let data;
+    try { data = JSON.parse(await this.app.vault.cachedRead(file)); } catch (_) { return []; }
+    const out = [];
+    const only = new Set(onlyIds || []);
+    for (const n of (data.nodes || [])) {
+      if (out.length >= max) break;
+      if (only.size && !only.has(n.id)) continue; // cards are selected: just their images
+      if (n.type !== 'file' || !isImageExt(String(n.file || '').split('.').pop())) continue;
+      const f = this.app.vault.getAbstractFileByPath(n.file);
+      if (!(f instanceof TFile)) continue;
+      try { out.push({ name: f.path, b64: await this.readImageB64(f), source: 'note' }); } catch (_) { /* too large */ }
+    }
+    return out;
+  }
+
+  /** Names of notes that embed or link to this file. */
+  linkingNotes(path) {
+    const out = [];
+    const resolved = this.app.metadataCache.resolvedLinks || {};
+    for (const [src, targets] of Object.entries(resolved)) {
+      if (targets && targets[path]) out.push(src.replace(/\.md$/, '').split('/').pop());
+      if (out.length >= 5) break;
+    }
+    return out;
+  }
+
+  /** Cached description of a vault image, created with the vision model when missing or stale. */
+  async getImageDescription(file) {
+    const descs = this.index.imageDescs || (this.index.imageDescs = {});
+    const cached = descs[file.path];
+    if (cached && cached.mtime === file.stat.mtime && cached.text) return cached.text;
+    const text = await this.describeImage(await this.readImageB64(file), IMAGE_INDEX_PROMPT);
+    descs[file.path] = { mtime: file.stat.mtime, model: this.settings.visionModel, text };
+    return text;
+  }
+
+  async clearImageDescriptions() {
+    this.index.imageDescs = {};
+    for (const [path, f] of Object.entries(this.index.files)) if (f.kind === 'image') delete this.index.files[path];
+    this.flat = null;
+    await this.saveIndex();
+    this.setStatus(this.statusLine());
+  }
+
+  /* ----------------------------- indexing ---------------------------- */
+
+  async buildIndex({ full = false, quiet = false } = {}) {
+    if (!this.isConfigured()) { if (!quiet) this.requireConfigured(); return; }
+    if (this.indexing) { if (!quiet) new Notice('Vault chat: indexing already in progress.'); return; }
+    this.indexing = true;
+    let notice = null;
+    try {
+      if (this.index.embedModel !== this.settings.embedModel) {
+        full = true; // vectors from a different model are not comparable
+        // Image descriptions don't depend on the embedding model, so keep them.
+        this.index = { version: INDEX_VERSION, embedModel: this.settings.embedModel, files: {}, imageDescs: this.index.imageDescs || {} };
+      }
+      if (full) this.index.files = {};
+      this.reuseVectors = !full;
+
+      const notes = this.app.vault.getMarkdownFiles().filter((f) => !this.isExcluded(f.path));
+      const others = this.app.vault.getFiles().filter((f) => {
+        const k = fileKind(f);
+        return (k === 'canvas' || k === 'pdf' || k === 'image') && this.isIndexable(f);
+      });
+      const files = [...notes, ...others];
+      const present = new Set(files.map((f) => f.path));
+      for (const p of Object.keys(this.index.files)) if (!present.has(p)) delete this.index.files[p];
+
+      const todo = files.filter((f) => {
+        const e = this.index.files[f.path];
+        return !e || e.quick || e.mtime !== f.stat.mtime;
+      });
+      this.flat = null;
+      if (!todo.length) {
+        await this.saveIndex();
+        const s = this.stats();
+        this.setStatus(this.statusLine());
+        if (!quiet) new Notice('Vault chat: index is up to date.');
+        return;
+      }
+
+      // Check Ollama is reachable before a long run.
+      await this.embed(['ping']);
+
+      const n = { note: 0, canvas: 0, pdf: 0, image: 0 };
+      for (const f of todo) n[fileKind(f)]++;
+      const todoImages = n.image;
+      const what = this.countsText({ notes: n.note, canvases: n.canvas, pdfs: n.pdf, images: n.image });
+      if (!quiet || todo.length > 20 || todoImages) notice = new Notice(`Vault chat: indexing ${what}…`, 0);
+      // A big first run: names and properties first (one short embedding per file), so search
+      // works within a minute or two; the contents follow and replace them.
+      const fresh = todo.filter((f) => !this.index.files[f.path]);
+      if (this.settings.quickFirst !== false && fresh.length >= 30) {
+        if (notice) notice.setMessage(`Vault chat: quick index of ${fresh.length} names and properties…`);
+        await this.quickIndex(fresh, (done, total) => {
+          const msg = `Vault chat: names and properties ${done}/${total}`;
+          this.setStatus(msg);
+          if (notice) notice.setMessage(msg + '…');
+        });
+        await this.saveIndex();
+        this.flat = null;
+        new Notice(`Vault chat: names and properties of ${fresh.length} files are searchable. Now indexing the contents in the background.`, 8000);
+      }
+
+      const started = Date.now();
+      await this.indexFiles(todo, (done, total, frac) => {
+        const secs = (Date.now() - started) / 1000;
+        const left = frac > 0.01 && secs > 8 ? Math.round((secs / frac) * (1 - frac)) : null;
+        const eta = left == null ? '' : left < 60 ? ', under a minute left' : `, about ${Math.round(left / 60)} min left`;
+        const msg = `Vault chat: indexing ${done}/${total} (${Math.floor(frac * 100)}%${eta})`;
+        this.setStatus(msg);
+        if (notice) notice.setMessage(msg + '…');
+      });
+      await this.saveIndex();
+      const s = this.stats();
+      this.setStatus(this.statusLine());
+      if (notice) { notice.hide(); notice = null; }
+      if (!quiet || todo.length > 20 || todoImages) new Notice(`Vault chat: indexed ${what} (${s.chunks} chunks total).`);
+    } catch (e) {
+      console.error('[vault-chat] indexing failed', e);
+      // Keep what was indexed before the failure; the next run continues from there.
+      try { await this.saveIndex(); } catch (_) { /* ignore */ }
+      if (notice) notice.hide();
+      this.setStatus('Vault chat: index error');
+      new Notice(`Vault chat: indexing failed — ${e.message}\nIs Ollama running and is "${this.settings.embedModel}" pulled?`, 10000);
+    } finally {
+      this.flat = null;
+      this.indexing = false;
+    }
+  }
+
+  /* ---------------------------- web search ---------------------------- */
+
+  /**
+   * One SearXNG search. Public instances only get what a browser sends: the results page, with
+   * browser headers, after loading the start page and its client CSS (the "link token" that marks
+   * a visitor as not-a-bot). JSON counts as an API call there (4 an hour) and flags the IP, so it's
+   * only tried on your own instance. Errors carry .reason (short, for reports) and .blocked.
+   */
+  async searxQuery(base, q, { images = false, timeout = 15000, json = false } = {}) {
+    const url = `${base}/search?q=${encodeURIComponent(q)}${images ? '&categories=images' : ''}`;
+    const fail = (reason, msg, blocked = true) => Object.assign(new Error(msg || `${base}: ${reason}.`), { reason, blocked });
+    const get = async (u, headers) => {
+      try {
+        return await withTimeout(requestUrl({ url: u, headers, throw: false }), timeout, 'timeout');
+      } catch (e) {
+        if (e.timeout) throw fail('timeout', `${base} didn't answer in time.`);
+        throw fail(`network error (${String(e.message || e).slice(0, 60)})`, `${base} couldn't be reached: ${e.message || e}`);
+      }
+    };
+    if (json) {
+      const res = await get(url + '&format=json', { 'User-Agent': WEB_UA, Accept: 'application/json', 'Accept-Language': 'en-US,en;q=0.8' });
+      let data = null;
+      if (res.status === 200) { try { data = res.json; } catch (_) { data = null; } }
+      if (data && Array.isArray(data.results)) {
+        return images
+          ? data.results.map((r) => ({ title: String(r.title || ''), image: String(r.img_src || ''), page: String(r.url || ''), size: r.resolution || '' }))
+          : data.results.map((r) => ({ title: String(r.title || ''), url: String(r.url || ''), snippet: String(r.content || '') }));
+      }
+    }
+    await this.searxSession(base, get);
+    const res = await get(url, Object.assign(browserHeaders('document'), { Referer: base + '/', 'Sec-Fetch-Site': 'same-origin' }));
+    if (res.status === 429) throw fail('rate limited (HTTP 429)', `${base} is limiting automated searches (HTTP 429).`);
+    if (res.status === 403) throw fail('refused (HTTP 403)', `${base} refused the search (HTTP 403).`);
+    if (res.status >= 400) throw fail(`HTTP ${res.status}`, `${base} returned HTTP ${res.status}.`);
+    const html = String(res.text || '');
+    const results = parseSearxHtml(html, base, images);
+    if (!results.length && !/id="results"|class="[^"]*\bresults\b|no results|keine ergebnisse|aucun résultat/i.test(html)) {
+      throw fail(/captcha|challenge|cloudflare|verify you are human|just a moment/i.test(html) ? 'bot check page' : 'no results page', `${base} didn't return a results page (probably a bot check).`);
+    }
+    return results;
+  }
+
+  /**
+   * Visit an instance like a browser before searching: the start page, then the client CSS it
+   * links to. Instances with link_token treat visitors who skip that as bots. Kept for 9 minutes
+   * (tokens live 10).
+   */
+  async searxSession(base, get) {
+    this.searxSessions = this.searxSessions || new Map();
+    const at = this.searxSessions.get(base);
+    if (at && Date.now() - at < 9 * 60e3) return;
+    const home = await get(base + '/', browserHeaders('document'));
+    if (home.status === 429) throw Object.assign(new Error(`${base} is limiting this computer (HTTP 429).`), { reason: 'rate limited (HTTP 429)', blocked: true });
+    if (home.status >= 400) throw Object.assign(new Error(`${base} returned HTTP ${home.status}.`), { reason: `HTTP ${home.status}`, blocked: true });
+    const css = /["'(](\/client[a-z0-9]+\.css)/i.exec(String(home.text || ''));
+    if (css) await get(base + css[1], Object.assign(browserHeaders('style'), { Referer: base + '/' }));
+    this.searxSessions.set(base, Date.now());
+  }
+
+  /**
+   * Pick public SearXNG instances: the best-graded ones from searx.space, test-searched from here
+   * at the same time; the fastest that really returns results comes first.
+   */
+  async pickPublicSearx() {
+    const res = await withTimeout(requestUrl({ url: SEARX_LIST_URL, headers: { 'User-Agent': WEB_UA }, throw: false }), 20000, 'searx.space didn\'t answer in time.');
+    let data = null;
+    if (res.status === 200) { try { data = res.json; } catch (_) { data = null; } }
+    if (!data) throw new Error(`Couldn't load the list of public SearXNG instances from searx.space (HTTP ${res.status}).`);
+    const all = rankSearxInstances(data);
+    const candidates = all.slice(0, 12);
+    if (!candidates.length) throw new Error(`searx.space lists ${Object.keys(data.instances || {}).length} instances, but none has A+ TLS, A+ CSP and vanilla HTML right now.`);
+    // Test them all at once. Once one answers, give the others 3 more seconds, then stop waiting:
+    // what answered by then is the ranking (slower ones wouldn't be picked anyway).
+    const ok = []; const failed = new Map();
+    await new Promise((/** @type {(v?: any) => void} */ resolve) => {
+      let pending = candidates.length; let timer = null;
+      const finish = () => { if (timer) clearTimeout(timer); resolve(); };
+      for (const c of candidates) {
+        this.searxQuery(c.url, 'weather', { timeout: 10000 })
+          .then(async (r) => {
+            if (!r.length) { failed.set(c.url, 'no results'); return; }
+            // Time a second search: the visit before the first one isn't repeated later.
+            const t = Date.now();
+            try { await this.searxQuery(c.url, 'news', { timeout: 10000 }); } catch (_) { /* the first one worked */ }
+            ok.push({ url: c.url, ms: Date.now() - t });
+            if (!timer) timer = setTimeout(finish, 3000);
+          })
+          .catch((e) => failed.set(c.url, e.reason || e.message))
+          .finally(() => { if (--pending === 0) finish(); });
+      }
+    });
+    ok.sort((a, b) => a.ms - b.ms);
+    const counts = {};
+    for (const r of failed.values()) counts[r] = (counts[r] || 0) + 1;
+    const report = Object.entries(counts).sort((a, b) => b[1] - a[1]).map(([r, n]) => `${n}× ${r}`).join(', ');
+    if (!ok.length) {
+      this.settings.searxPublic = Object.assign({}, this.settings.searxPublic || {}, { report: `${new Date().toLocaleString()}: ${candidates.length} tested, none worked (${report}).` });
+      await this.saveSettings();
+      throw new Error(`None of the ${candidates.length} best public SearXNG instances worked from here: ${report}.` +
+        (/429|403|bot check/.test(report) ? ' They are limiting automated searches from your IP address; this usually clears within an hour. Meanwhile DuckDuckGo is used.' : ''));
+    }
+    this.settings.searxPublic = {
+      ranked: ok.map((x) => x.url), ms: Object.fromEntries(ok.map((x) => [x.url, x.ms])), at: Date.now(),
+      report: `${candidates.length} tested: ${ok.length} worked${report ? `; ${report}` : ''}.`,
+    };
+    await this.saveSettings();
+    return this.settings.searxPublic;
+  }
+
+  /** Search with the picked public instance; on failure try the next ones, and re-pick once. */
+  async publicSearxSearch(q, opts) {
+    let st = this.settings.searxPublic;
+    let fresh = false;
+    if (!st || !Array.isArray(st.ranked) || !st.ranked.length || Date.now() - (st.at || 0) > 24 * 3600e3) { st = await this.pickPublicSearx(); fresh = true; }
+    let lastErr = null;
+    for (let round = 0; round < 2; round++) {
+      for (const base of st.ranked.slice(0, 4)) {
+        try {
+          const results = await this.searxQuery(base, q, opts);
+          if (base !== st.ranked[0]) {
+            // Keep using the one that works.
+            st.ranked = [base, ...st.ranked.filter((u) => u !== base)];
+            await this.saveSettings();
+          }
+          return { results, via: base };
+        } catch (e) { lastErr = e; }
+      }
+      if (fresh) break;
+      st = await this.pickPublicSearx(); fresh = true;
+    }
+    throw lastErr || new Error('No public SearXNG instance answered.');
+  }
+
+  /**
+   * Embed items ({ text }) in batches, `parallel` requests at a time. onBatch(batch, vecs) runs
+   * after each batch. Stops at the first error and throws it.
+   */
+  async embedInParallel(items, onBatch) {
+    const parallel = Math.max(1, Math.min(8, Number(this.settings.embedParallel) || 2));
+    const batches = [];
+    for (let i = 0; i < items.length; i += EMBED_BATCH) batches.push(items.slice(i, i + EMBED_BATCH));
+    let next = 0; let failed = null;
+    const worker = async () => {
+      while (!failed && next < batches.length) {
+        const batch = batches[next++];
+        let vecs;
+        try { vecs = await this.embed(batch.map((x) => x.text)); } catch (e) { failed = failed || e; return; }
+        if (!vecs || vecs.length !== batch.length) { failed = failed || new Error(`The embedding model returned ${vecs ? vecs.length : 0} vectors for ${batch.length} texts.`); return; }
+        try { await onBatch(batch, vecs); } catch (e) { failed = failed || e; return; }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(parallel, batches.length) }, worker));
+    if (failed) throw failed;
+  }
+
+  /** First pass for a big run: one chunk per file with its name and, for notes, its properties. */
+  async quickIndex(files, onProgress) {
+    const { doc } = embedPrefixes(this.settings.embedModel);
+    const items = [];
+    for (const file of files) {
+      const kind = fileKind(file);
+      let chunk = null;
+      if (kind === 'note') { try { chunk = propertiesChunk(await this.app.vault.cachedRead(file)); } catch (_) { /* name only */ } }
+      if (!chunk) chunk = { heading: '', text: NAME_ONLY };
+      const title = kind === 'note' ? file.basename : file.path;
+      items.push({ file, kind, chunk, text: embedTextFor(doc, kind, title, chunk) });
+    }
+    let done = 0;
+    await this.embedInParallel(items, (batch, vecs) => {
+      batch.forEach((x, i) => {
+        // Don't overwrite a file that got fully indexed meanwhile.
+        if (this.index.files[x.file.path] && !this.index.files[x.file.path].quick) return;
+        this.index.files[x.file.path] = { mtime: x.file.stat.mtime, kind: x.kind, quick: true, chunks: [Object.assign({ vec: vecs[i] }, x.chunk)] };
+      });
+      done += batch.length;
+      this.flat = null;
+      onProgress(done, items.length);
+    });
+  }
+
+  async indexFiles(files, onProgress) {
+    const { doc } = embedPrefixes(this.settings.embedModel);
+    const size = Math.max(200, Number(this.settings.chunkSize));
+    const overlap = Math.max(0, Math.min(Number(this.settings.chunkOverlap), size / 2));
+    const parallel = Math.max(1, Math.min(8, Number(this.settings.embedParallel) || 2));
+    const reuse = this.reuseVectors !== false;
+    this.reuseVectors = true;
+    let done = 0;
+    // Progress by size, so one huge note moves the bar as its chunks are embedded.
+    const weight = (f) => (fileKind(f) === 'image' ? 50000 : Math.max(500, (f.stat && f.stat.size) || 0));
+    const totalW = files.reduce((n, f) => n + weight(f), 0) || 1;
+    let doneW = 0;
+    const progress = () => onProgress(done, files.length, Math.min(1, doneW / totalW));
+    const skip = (f) => { done++; doneW += weight(f); };
+    let lastSave = Date.now();
+    let saving = null;
+    // Saving writes the whole index, so do it by time rather than after every few files.
+    const maybeSave = async (force) => {
+      if (saving) return saving;
+      if (!force && Date.now() - lastSave < 60000) return;
+      lastSave = Date.now();
+      saving = this.saveIndex().finally(() => { saving = null; });
+      return saving;
+    };
+    const store = (job) => {
+      this.index.files[job.file.path] = {
+        mtime: job.file.stat.mtime, kind: job.kind, noText: job.noText || undefined,
+        chunks: job.chunks.map((c, i) => Object.assign({ heading: c.heading, text: c.text, vec: job.vecs[i] }, job.b64s[i] ? { b64: job.b64s[i] } : {})),
+      };
+      done++;
+      doneW += (job.w || 0) - (job.credited || 0);
+      this.flat = null;
+    };
+
+    // Text files go through in windows: read and chunk a window, embed what's new in parallel
+    // batches, store, repeat. Chunks whose text didn't change keep their vectors.
+    const textFiles = files.filter((f) => fileKind(f) !== 'image');
+    const imageFiles = files.filter((f) => fileKind(f) === 'image');
+    const WINDOW = EMBED_BATCH * parallel * 8;
+    let reused = 0; let embedded = 0;
+    for (let at = 0; at < textFiles.length;) {
+      const jobs = []; const queue = [];
+      while (at < textFiles.length && queue.length < WINDOW) {
+        const file = textFiles[at++];
+        const kind = fileKind(file);
+        let content;
+        try {
+          content = await this.readAsText(file);
+        } catch (e) {
+          console.warn(`[vault-chat] could not read ${file.path}:`, e.message);
+          // Remember the failure so a broken file isn't re-read on every run.
+          this.index.files[file.path] = { mtime: file.stat.mtime, kind, noText: kind === 'pdf' || undefined, chunks: [] };
+          skip(file);
+          continue;
+        }
+        if (kind === 'pdf' && !content) {
+          // Scanned PDF (only images inside): nothing to index.
+          this.index.files[file.path] = { mtime: file.stat.mtime, kind, noText: true, chunks: [] };
+          skip(file);
+          continue;
+        }
+        let chunks = chunkMarkdown(content, size, overlap);
+        // Properties are their own chunk, so they're searchable (and match the quick first pass).
+        const props = kind === 'note' ? propertiesChunk(content) : null;
+        if (props) chunks.unshift(props);
+        if (!chunks.length) chunks = [{ heading: '', text: kind === 'canvas' ? '(empty canvas)' : '(empty note)' }];
+        const title = kind === 'note' ? file.basename : file.path;
+        const embedText = (c) => embedTextFor(doc, kind, title, c);
+        const texts = chunks.map(embedText);
+        // Vectors already made for this file, by the exact text they were made from.
+        const known = new Map();
+        // Quick-pass entries were just made with this model, so they're reused even on a full rebuild.
+        const prev = this.index.files[file.path] && (reuse || this.index.files[file.path].quick) ? this.index.files[file.path] : null;
+        if (prev && prev.chunks) for (const c of prev.chunks) if (c.vec) known.set(embedText(c), c);
+        const job = { file, kind, chunks, vecs: new Array(chunks.length), b64s: new Array(chunks.length), left: 0, w: weight(file), credited: 0 };
+        texts.forEach((t, i) => {
+          const k = known.get(t);
+          if (k) { job.vecs[i] = k.vec; job.b64s[i] = k.b64; reused++; } else { job.left++; queue.push({ job, i, text: t }); }
+        });
+        job.credited = job.w * (1 - job.left / chunks.length); doneW += job.credited;
+        if (job.left) jobs.push(job); else store(job);
+      }
+      progress();
+
+      try {
+        await this.embedInParallel(queue, async (batch, vecs) => {
+          batch.forEach((x, i) => {
+            x.job.vecs[x.i] = vecs[i];
+            const c = x.job.w / x.job.chunks.length; x.job.credited += c; doneW += c;
+            if (--x.job.left === 0) store(x.job);
+          });
+          embedded += batch.length;
+          progress();
+          await maybeSave(false);
+        });
+      } finally {
+        if (saving) await saving;
+      }
+    }
+    if (reused) console.log(`[vault-chat] indexing: ${embedded} chunks embedded, ${reused} unchanged chunks reused`);
+
+    let pending = []; // images: { file, chunks, texts }
+    let pendingCount = 0;
+    const flush = async () => {
+      if (!pending.length) return;
+      const vecs = await this.embed(pending.map((p) => p.texts[0]));
+      pending.forEach((p, i) => store({ file: p.file, kind: 'image', chunks: p.chunks, vecs: [vecs[i]], b64s: [], w: weight(p.file) }));
+      pending = [];
+      pendingCount = 0;
+      progress();
+    };
+
+    // Images are slow (one vision call each), so flush and save in small steps.
+    let failuresInARow = 0;
+    let lastError = '';
+    let sinceImageSave = 0;
+    for (const file of imageFiles) {
+      if (!this.imagesEnabled()) break; // turned off mid-run
+      let desc;
+      try {
+        desc = await this.getImageDescription(file);
+        failuresInARow = 0;
+      } catch (e) {
+        console.warn(`[vault-chat] could not describe ${file.path}:`, e.message);
+        lastError = e.message;
+        skip(file);
+        progress();
+        if (e.fatal) {
+          new Notice(`Vault chat: image indexing stopped.\n${e.message}`, 15000);
+          break;
+        }
+        if (++failuresInARow >= 3) {
+          new Notice(`Vault chat: stopped describing images after 3 failures in a row.\n${lastError}`, 10000);
+          break;
+        }
+        continue;
+      }
+      const used = this.linkingNotes(file.path);
+      const chunk = { heading: 'Image description', text: desc };
+      const text = `${doc}Image: ${file.path}${used.length ? `\nEmbedded in: ${used.join(', ')}` : ''}\n\n${desc}`;
+      pending.push({ file, chunks: [chunk], texts: [text], kind: 'image' });
+      pendingCount++;
+      if (pendingCount >= 5) await flush();
+      if (++sinceImageSave >= 10) { sinceImageSave = 0; await this.saveIndex(); }
+    }
+    await flush();
+  }
+
+  registerVaultEvents() {
+    const queue = (path) => {
+      if (!this.settings.autoIndex || !this.isConfigured()) return;
+      this.pendingPaths.add(path);
+      if (this.pendingTimer) window.clearTimeout(this.pendingTimer);
+      this.pendingTimer = window.setTimeout(() => this.processPending(), 4000);
+    };
+    this.registerEvent(this.app.vault.on('modify', (f) => { if (this.isIndexable(f)) queue(f.path); }));
+    this.registerEvent(this.app.vault.on('create', (f) => { if (this.isIndexable(f)) queue(f.path); }));
+    this.registerEvent(this.app.vault.on('delete', (f) => {
+      const descs = this.index.imageDescs || {};
+      if (descs[f.path]) delete descs[f.path];
+      if (this.index.files[f.path]) { delete this.index.files[f.path]; this.flat = null; queue(null); }
+    }));
+    this.registerEvent(this.app.vault.on('rename', (f, oldPath) => {
+      const descs = this.index.imageDescs || {};
+      if (descs[oldPath]) { descs[f.path] = descs[oldPath]; delete descs[oldPath]; }
+      if (this.index.files[oldPath]) {
+        this.index.files[f.path] = this.index.files[oldPath];
+        delete this.index.files[oldPath];
+        this.flat = null;
+      }
+      if (this.isIndexable(f)) queue(f.path);
+    }));
+  }
+
+  async processPending() {
+    this.pendingTimer = null;
+    if (!this.isConfigured()) { this.pendingPaths.clear(); return; }
+    if (this.indexing) { this.pendingTimer = window.setTimeout(() => this.processPending(), 4000); return; }
+    const paths = [...this.pendingPaths].filter(Boolean);
+    this.pendingPaths.clear();
+    const files = paths
+      .map((p) => this.app.vault.getAbstractFileByPath(p))
+      .filter((f) => this.isIndexable(f));
+    this.indexing = true;
+    try {
+      if (files.length) await this.indexFiles(files, () => {});
+      this.saveIndexSoon();
+      const s = this.stats();
+      this.setStatus(this.statusLine());
+    } catch (e) {
+      console.warn('[vault-chat] background update failed', e);
+      this.setStatus('Vault chat: update failed (Ollama?)');
+    } finally {
+      this.flat = null;
+      this.indexing = false;
+    }
+  }
+
+  /* ------------------------------ search ----------------------------- */
+
+  getFlat() {
+    if (!this.flat) {
+      const flat = [];
+      for (const [path, f] of Object.entries(this.index.files)) {
+        // Files from the quick first pass: say that the contents aren't indexed yet.
+        const hint = f.quick ? '\n(Only the name and properties are indexed so far. Use read_note for the contents.)' : '';
+        f.chunks.forEach((c, idx) => flat.push({ path, idx, kind: f.kind || 'note', heading: c.heading, text: (c.text === NAME_ONLY ? '' : c.text) + hint, vec: c.vec }));
+      }
+      this.flat = flat;
+    }
+    return this.flat;
+  }
+
+  /**
+   * Find the chunks most similar to `query`.
+   * relevance 'strict' / 'balanced': keep only chunks that stand out from the rest of the vault for
+   * this query (z-score against all chunks) and are close to the best match; 'off': plain top-k.
+   * perNote: at most this many chunks from one file. The result has a `.meta` with the score
+   * statistics and each file's best score, used to judge whether the open window is related.
+   */
+  async search(query, k, { relevance = 'off', perNote = 0 } = {}) {
+    const flat = this.getFlat();
+    const empty = Object.assign([], { meta: { n: 0, bestByPath: new Map() } });
+    if (!flat.length) return empty;
+    const { query: qp } = embedPrefixes(this.settings.embedModel);
+    const [qv] = await this.embed([qp + query]);
+    const scored = flat.map((c) => ({ c, score: dot(qv, c.vec) }));
+    scored.sort((a, b) => b.score - a.score);
+    const n = scored.length;
+    // Median and MAD instead of mean and standard deviation: a handful of strong matches must not
+    // drag the baseline up and hide themselves. z = how far a score sits above the typical chunk.
+    const asc = scored.map((s) => s.score).reverse();
+    const median = asc[Math.floor(n / 2)];
+    const dev = asc.map((x) => Math.abs(x - median)).sort((a, b) => a - b);
+    const spread = 1.4826 * dev[Math.floor(n / 2)] || 0;
+    const best = scored[0].score;
+    const bestByPath = new Map();
+    for (const s of scored) if (!bestByPath.has(s.c.path)) bestByPath.set(s.c.path, s.score);
+    const z = (score) => (spread > 1e-6 ? (score - median) / spread : 0);
+    let list = scored;
+    if (relevance !== 'off') {
+      const cfg = relevance === 'strict' ? { z: 3.5, margin: 0.08 } : { z: 2.5, margin: 0.15 };
+      // In tiny vaults the statistics mean little; rely on closeness to the best match only.
+      list = scored.filter((s) => s.score >= best - cfg.margin && (n < 30 || z(s.score) >= cfg.z));
+      // Safety net: if nothing passes but the best match still clearly stands out, keep just that one.
+      if (!list.length && n >= 30 && z(best) >= 2) list = [scored[0]];
+    }
+    if (perNote > 0) {
+      const count = new Map();
+      list = list.filter((s) => { const c = (count.get(s.c.path) || 0) + 1; count.set(s.c.path, c); return c <= perNote; });
+    }
+    const hits = /** @type {any} */ (list.slice(0, k).map((s) => Object.assign({ score: s.score }, s.c)));
+    hits.meta = { n, median, spread, best, bestByPath, z };
+    return hits;
+  }
+}
