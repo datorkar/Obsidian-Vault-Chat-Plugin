@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.27.0
 
 ### Faster
 - Streaming answers render block by block: finished paragraphs are rendered once, only the one being written is redone. Renders run one at a time and always show the newest text, so long answers no longer slow down or show doubled text.
