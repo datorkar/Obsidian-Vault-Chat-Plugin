@@ -229,3 +229,19 @@ export function splitThinking(text) {
   });
   return { thinking, rest: rest.trim() };
 }
+
+/**
+ * Settings as they're written to data.json: only values that differ from the defaults (compared
+ * as JSON). Values left at their default follow it when a later version changes it.
+ * @param {Record<string, any>} settings
+ * @param {Record<string, any>} defaults
+ */
+export function settingsToSave(settings, defaults) {
+  const out = {};
+  for (const [k, v] of Object.entries(settings)) {
+    if (v === undefined) continue;
+    if (k in defaults && JSON.stringify(v) === JSON.stringify(defaults[k])) continue;
+    out[k] = v;
+  }
+  return out;
+}

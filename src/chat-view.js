@@ -1,6 +1,7 @@
-import { ItemView, MarkdownRenderer, Notice, Platform, TFile, normalizePath, setIcon } from 'obsidian';
+import { Component, ItemView, MarkdownRenderer, Notice, Platform, TFile, normalizePath, setIcon } from 'obsidian';
 import { canvasCardLabel, canvasId, shortCanvasIds } from './canvas.js';
 import { AGENT_PROMPT, MEMORY_SUMMARY_PROMPT, NUDGE_PROMPT, READONLY_PROMPT, RESEARCH_CONDENSE_PROMPT, RESEARCH_EXTRACT_PROMPT, RESEARCH_PLAN_PROMPT, RESEARCH_REPORT_PROMPT, VIEW_TYPE, WEB_PROMPT, parseResearchPlan } from './constants.js';
+import { BlockRenderer, latestQueue } from './stream-render.js';
 import { IMAGE_MIME, SourceRegister, citedNumbers, claimsChange, estimateTokens, hideToolMarkup, imageQuestionPrompt, isImageExt, likelyUsed, looksLikeEditRequest, parseTextToolCalls, splitThinking } from './helpers.js';
 import { bytesToB64, dot, embedPrefixes, fileKind, mergeAdjacentHits, stripFrontmatter } from './indexing.js';
 import { OllamaSetupModal, canOfferOllamaSetup } from './installer.js';
@@ -443,7 +444,7 @@ export class ChatView extends ItemView {
       for (const a of m.actions) this.renderAction(acts, { kind: a.kind, label: a.label, path: a.path });
     }
     const seg = el.body.createDiv({ cls: 'vco-seg markdown-rendered' });
-    await this.renderAnswer(seg, m.text || '(no answer)');
+    await this.renderAnswer(seg, m.text || '(no answer)', '', { final: true });
     const register = new SourceRegister();
     for (const src of m.sources || []) register.items.push(Object.assign({ key: `${src.url || src.path}#${register.items.length}` }, src));
     this.linkCitations(el.body, register);
@@ -481,7 +482,13 @@ export class ChatView extends ItemView {
    * fold stays the same element (clicks and scrolling keep working), its text follows the end only
    * while you're at the bottom of it, and the answer is only re-rendered when it changed.
    */
-  async renderAnswer(el, text, suffix = '') {
+  /**
+   * @param {any} el
+   * @param {string} text
+   * @param {string} [suffix]
+   * @param {{ final?: boolean }} [opts] final: the text is complete (see BlockRenderer.update)
+   */
+  async renderAnswer(el, text, suffix = '', { final = false } = {}) {
     const { thinking, rest } = splitThinking(text);
     const child = (cls) => Array.from(el.children).find((c) => c.classList.contains(cls)) || null;
     let d = child('vco-thinking');
@@ -508,14 +515,34 @@ export class ChatView extends ItemView {
     const md = rest + suffix;
     if (md) {
       if (!ans) ans = el.createDiv({ cls: 'vco-answer' });
-      if (ans.vcoMd !== md) { ans.vcoMd = md; await this.renderMarkdown(ans, md); }
-    } else if (ans) ans.remove();
+      if (!ans.vcoBlocks) ans.vcoBlocks = new BlockRenderer(ans, (src, box) => this.renderMarkdownInto(box, src));
+      await ans.vcoBlocks.update(md, { final });
+    } else if (ans) { if (ans.vcoBlocks) ans.vcoBlocks.clear(); ans.remove(); }
   }
 
-  async renderMarkdown(el, md) {
-    el.empty();
-    if (MarkdownRenderer.render) await MarkdownRenderer.render(this.app, md, el, '', this);
-    else await MarkdownRenderer.renderMarkdown(md, el, '', this);
+  /**
+   * Render Markdown into an empty element, with its own child component (embeds and other
+   * renderers register on it), so replacing the element can release them. Returns the release.
+   */
+  async renderMarkdownInto(el, md) {
+    const owner = this.addChild(new Component());
+    if (MarkdownRenderer.render) await MarkdownRenderer.render(this.app, md, el, '', owner);
+    else await MarkdownRenderer.renderMarkdown(md, el, '', owner);
+    return () => this.removeChild(owner);
+  }
+
+  /**
+   * A render queue for one streamed reply: renders never overlap, and each one shows the newest
+   * text (see latestQueue). Jobs are functions returning { el, text, suffix, final }, read when the
+   * render starts, so a fast stream doesn't copy its text on every token.
+   */
+  answerQueue() {
+    return latestQueue(async (/** @type {() => { el: any, text: string, suffix?: string, final?: boolean }} */ get) => {
+      const { el, text, suffix = '', final = false } = get();
+      if (!el || !el.isConnected) return;
+      await this.renderAnswer(el, text, suffix, { final });
+      this.scrollDown();
+    }, { minGap: 80 });
   }
 
   /** Follow new content only while you're at the bottom; force when you send something. */
@@ -556,7 +583,11 @@ export class ChatView extends ItemView {
    * Build the vault context for one question: only excerpts that are relevant to it, and the open
    * note only when the question is about it. Returns { context, sources, activeRelevant }.
    */
-  async buildContext(question) {
+  /**
+   * @param {string} question
+   * @param {{ onStatus?: (text: string) => void }} [opts] onStatus: progress text (e.g. while reranking)
+   */
+  async buildContext(question, { onStatus } = {}) {
     const p = this.plugin;
     const parts = [];
     const sources = [];
@@ -574,7 +605,7 @@ export class ChatView extends ItemView {
       const filters = folders.length && !(inlineFilters && inlineFilters.folder) ? Object.assign({}, inlineFilters, { folder: folders }) : inlineFilters;
       const asked = inlineQuery.replace(/@\[\[([^\]|#]+)[^\]]*\]\]/g, '$1').replace(/(^|\s)@(?:[^\s@[\]/]+\/)+/g, '$1').trim() || inlineQuery;
       const q = prev.length && asked.length < 80 ? `${prev[0]}\n${asked}` : asked;
-      hits = await p.search(q, Number(p.settings.topK), { relevance, perNote: Number(p.settings.maxPerNote) || 0, filters });
+      hits = await p.search(q, Number(p.settings.topK), { relevance, perNote: Number(p.settings.maxPerNote) || 0, filters, onStatus });
       if (filters) parts.push(`(Vault excerpts are limited to: ${Object.entries(filters).map(([k, v]) => `${k} ${[].concat(v).join(', ')}`).join('; ')}.)`);
     }
 
@@ -694,14 +725,9 @@ export class ChatView extends ItemView {
     const changedFiles = new Set();
     const shownActions = []; // for the saved chat
     let seg = null;
-    let scheduled = false;
     let histQuestion = question;
-    const render = async () => {
-      scheduled = false;
-      if (!seg) return;
-      await this.renderAnswer(seg, hideToolMarkup(answer));
-      this.scrollDown();
-    };
+    const queue = this.answerQueue();
+    const live = () => { const el = seg; return () => ({ el, text: hideToolMarkup(answer) }); };
 
     try {
       let context = '';
@@ -710,7 +736,7 @@ export class ChatView extends ItemView {
       let openWindow = null;
       if (this.useVault || p.settings.includeActiveNote) {
         if (this.useVault && !p.stats().files && !allowEdits) throw new Error(p.settings.autoIndex ? 'The vault is still being indexed. Try again in a moment.' : 'The vault is not indexed yet. Run "Update index" from the command palette, or turn on "Keep index up to date automatically" in settings.');
-        if (p.stats().files || !this.useVault) ({ context, sources, activeRelevant, openWindow } = await this.buildContext(question));
+        if (p.stats().files || !this.useVault) ({ context, sources, activeRelevant, openWindow } = await this.buildContext(question, { onStatus: (t) => status.setText(t) }));
       }
       // One numbering for this answer: context excerpts first (they're [1]..[n] in the prompt).
       const register = new SourceRegister();
@@ -759,11 +785,10 @@ export class ChatView extends ItemView {
 
       // Tools: reading tools always, write tools when edits are on. Native function calling when the
       // model supports it; otherwise the model writes calls as JSON, which parseTextToolCalls picks up.
-      const chatCaps = await p.getModelCaps(p.settings.chatModel);
-      this.tools.canSeeImages = chatCaps && chatCaps.includes('vision') ? 'chat' : p.settings.visionModel ? 'vision' : false;
+      const caps = await p.getModelCaps(p.settings.chatModel);
+      this.tools.canSeeImages = caps && caps.includes('vision') ? 'chat' : p.settings.visionModel ? 'vision' : false;
       const tools = this.tools.definitions(allowEdits);
       const toolNames = tools.map((t) => t.function.name);
-      const caps = await p.getModelCaps(p.settings.chatModel);
       let native = p.settings.toolMode !== 'text' && !(caps && !caps.includes('tools')) && !(p.noNativeTools || new Set()).has(p.settings.chatModel);
       const buildSystem = () => p.settings.systemPrompt +
         toolReference(tools, { editsOn: allowEdits, disabled: allowEdits ? this.tools.disabledToolNames() : [], native }) +
@@ -839,7 +864,7 @@ export class ChatView extends ItemView {
         const onPiece = (piece) => {
           answer += piece;
           status.hide();
-          if (!scheduled) { scheduled = true; window.setTimeout(render, 80); }
+          queue.request(live());
         };
         try {
           res = await p.chat(msgs, onPiece, this.abort.signal, native ? tools : null);
@@ -861,7 +886,7 @@ export class ChatView extends ItemView {
           const parsed = parseTextToolCalls(answer, toolNames);
           if (parsed.calls.length) { calls = parsed.calls; answer = parsed.text; }
         }
-        await render();
+        { const el = seg; const text = hideToolMarkup(answer); await queue.flush(() => ({ el, text, final: true })); }
         if (!answer.trim()) { seg.remove(); seg = null; }
         const clean = answer.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
 
@@ -948,7 +973,7 @@ export class ChatView extends ItemView {
     } catch (e) {
       status.remove();
       if (e.name === 'AbortError') {
-        if (answer && seg) await this.renderAnswer(seg, answer, '\n\n*(stopped)*');
+        if (answer && seg) { const el = seg; const text = hideToolMarkup(answer); await queue.flush(() => ({ el, text, suffix: '\n\n*(stopped)*', final: true })); }
         else a.body.createDiv({ cls: 'vco-pending', text: '(stopped)' });
         if (finalParts.length || answer || actionLog.length) {
           this.history.push({ role: 'user', content: histQuestion });
@@ -998,7 +1023,7 @@ export class ChatView extends ItemView {
         const vecs = await p.embed(todo.map((i) => doc + this.pairText(i, 1200)));
         todo.forEach((i, j) => this.turnVecs.set(i, vecs[j]));
       }
-      [qv] = await p.embed([query + question]);
+      qv = await p.embedQuery(query + question);
     } catch (e) {
       console.warn('[vault-chat] conversation memory skipped:', e.message);
       return [];
@@ -1221,9 +1246,10 @@ export class ChatView extends ItemView {
     // over what it reasoned so far.
     step('Writing the report…');
     const seg = a.body.createDiv({ cls: 'vco-seg markdown-rendered' });
-    let md = ''; let scheduled = false;
-    const render = async () => { scheduled = false; await this.renderAnswer(seg, md); this.scrollDown(); };
-    const schedule = () => { if (!scheduled) { scheduled = true; window.setTimeout(render, 80); } };
+    let md = '';
+    const queue = this.answerQueue();
+    const schedule = () => queue.request(() => ({ el: seg, text: md }));
+    const render = (final = false) => { const text = md; return queue.flush(() => ({ el: seg, text, final })); };
     const prompt = RESEARCH_REPORT_PROMPT(question, findings.join('\n\n'));
     const mode = p.settings.researchReportThinking || 'short';
     const thinkingOn = mode !== 'off' && !!(await p.thinkSetting(p.settings.chatModel));
@@ -1260,7 +1286,7 @@ export class ChatView extends ItemView {
     }
     const thought = reasoning();
     md = (thought ? `<think>${thought}</think>` : '') + report;
-    await render();
+    await render(true);
     status.remove();
 
     const used = this.usedSources(report, register, [], null);

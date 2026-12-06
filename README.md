@@ -246,6 +246,7 @@ If it still struggles: use a model with good tool support (`qwen3:8b` or larger 
 - **Open chat**
 - **Update index (changed notes only)** — normally not needed: with **Keep index up to date automatically** on (the default), new and changed files are indexed by themselves.
 - **Rebuild index from scratch** — use after changing chunk size.
+- **Stop indexing** — stops a running build or update (also the **Stop** button in the progress notice). What was indexed is kept; **Update index** continues from there.
 - **Show the tools the model can use** — the full tool list with every parameter.
 - **Show recent tool calls** — the last 100 tool calls with arguments and results, to see what went wrong.
 - **Selection: Ask about selection / Explain / Summarize / Find related notes / Rewrite selection…** — for selected text in a note (also in the right-click menu).

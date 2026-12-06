@@ -2,7 +2,7 @@ import { Notice, Platform, Plugin, TFile, normalizePath, requestUrl } from 'obsi
 import { canvasToText } from './canvas.js';
 import { ChatView } from './chat-view.js';
 import { DEFAULT_SETTINGS, DEFAULT_SYSTEM_PROMPT, EMBED_BATCH, INDEX_VERSION, OLD_DEFAULT_PROMPTS, VIEW_TYPE } from './constants.js';
-import { IMAGE_INDEX_PROMPT, isImageExt } from './helpers.js';
+import { IMAGE_INDEX_PROMPT, isImageExt, settingsToSave } from './helpers.js';
 import { NAME_ONLY, b64ToF32, bytesToB64, chunkMarkdown, embedPrefixes, embedTextFor, extractPdfText, fileKind, normalizeVec, pdfHasText, pdfPagesToMarkdown, propertiesChunk } from './indexing.js';
 import { Bm25Index, decodeVectors, encodeVectors, fuseRankings, matchesFilters, normalizeFilters, scoreVectors } from './search.js';
 import { OllamaSetupModal } from './installer.js';
@@ -26,6 +26,11 @@ export class VaultChatPlugin extends Plugin {
     this.indexing = false;
     this.pendingPaths = new Set();
     this.pendingTimer = null;
+    this.stopRequested = false;
+    this.queryVecs = new Map(); // recent query embeddings (search and conversation recall share them)
+    this.retryDelay = 0;
+    this.retryTimer = null;
+    this.register(() => { if (this.retryTimer) window.clearTimeout(this.retryTimer); });
     this.chats = new ChatStore(this);
 
     this.statusEl = this.addStatusBarItem();
@@ -38,6 +43,7 @@ export class VaultChatPlugin extends Plugin {
     if (Platform && Platform.isDesktopApp) this.addCommand({ id: 'install-ollama', name: 'Install Ollama and models', callback: () => new OllamaSetupModal(this.app, this).open() });
     this.addCommand({ id: 'update-index', name: 'Update index (changed notes only)', callback: () => this.buildIndex({ full: false }) });
     this.addCommand({ id: 'rebuild-index', name: 'Rebuild index from scratch', callback: () => this.buildIndex({ full: true }) });
+    this.addCommand({ id: 'stop-indexing', name: 'Stop indexing', callback: () => this.stopIndexing() });
     this.addCommand({ id: 'show-tools', name: 'Show the tools the model can use', callback: () => new ToolListModal(this.app, this).open() });
     this.addCommand({ id: 'show-tool-log', name: 'Show recent tool calls', callback: () => new ToolLogModal(this.app, this).open() });
 
@@ -344,8 +350,9 @@ export class VaultChatPlugin extends Plugin {
     }
   }
 
+  /** Only values that differ from the defaults are written, so a later default change reaches you. */
   async saveSettings() {
-    await this.saveData(this.settings);
+    await this.saveData(settingsToSave(this.settings, DEFAULT_SETTINGS));
   }
 
   get indexPath() {
@@ -419,7 +426,12 @@ export class VaultChatPlugin extends Plugin {
   }
 
   statusLine() {
-    return `Vault chat: ${this.countsText()} indexed`;
+    return `Vault chat: ${this.countsText()} indexed${this.kwBuild ? ' · keyword search warming up…' : ''}`;
+  }
+
+  /** The idle status line, unless indexing is showing its progress. */
+  refreshIdleStatus() {
+    if (!this.indexing && this.isConfigured()) this.setStatus(this.statusLine());
   }
 
   imagesEnabled() {
@@ -472,9 +484,12 @@ export class VaultChatPlugin extends Plugin {
   }
 
   isExcluded(path) {
-    const prefixes = this.settings.excludedFolders
-      .split(/[\n,]/).map((s) => s.trim().replace(/^\/+|\/+$/g, '')).filter(Boolean);
-    return prefixes.some((p) => path === p || path.startsWith(p + '/'));
+    const raw = String(this.settings.excludedFolders || '');
+    if (this.excludedFor !== raw) {
+      this.excludedFor = raw;
+      this.excludedPrefixes = raw.split(/[\n,]/).map((s) => s.trim().replace(/^\/+|\/+$/g, '')).filter(Boolean);
+    }
+    return this.excludedPrefixes.some((p) => path === p || path.startsWith(p + '/'));
   }
 
   /* ---------------------------- index I/O ---------------------------- */
@@ -522,30 +537,45 @@ export class VaultChatPlugin extends Plugin {
    * a quarter of the size of float32 with practically the same search results). Both carry the
    * same random token so a half-finished save is detected on load.
    */
-  async saveIndex() {
+  saveIndex() {
     if (this.saveTimer) { window.clearTimeout(this.saveTimer); this.saveTimer = null; }
-    const files = {};
+    // One save at a time: two saves writing at once could pair index.json from one with index.bin
+    // from the other.
+    const run = (this.saveChain || Promise.resolve()).then(() => this.writeIndex());
+    this.saveChain = run.catch(() => {});
+    return run;
+  }
+
+  async writeIndex() {
+    // Serialized file by file, pausing every few milliseconds so a large index doesn't freeze
+    // Obsidian while it's saved. The list of files is taken first: each file's entry is replaced
+    // whole when it changes, so its chunks and vectors stay consistent with each other.
+    const entries = Object.entries(this.index.files);
+    const parts = [];
     const vecs = [];
     let dims = 0;
-    for (const [path, f] of Object.entries(this.index.files)) {
+    let slice = Date.now();
+    for (const [path, f] of entries) {
       const chunks = f.chunks.filter((c) => c.vec && c.vec.length);
-      for (const c of chunks) { if (!dims) dims = c.vec.length; vecs.push(c.vec); }
-      files[path] = {
+      for (const c of chunks) {
+        if (!dims) dims = c.vec.length;
+        if (c.vec.length !== dims) throw new Error('The index has vectors of different sizes; rebuild it from scratch.');
+        vecs.push(c.vec);
+      }
+      parts.push(`${JSON.stringify(path)}:${JSON.stringify({
         mtime: f.mtime,
         kind: f.kind || 'note',
         noText: f.noText || undefined,
         quick: f.quick || undefined,
         chunks: chunks.map((c) => ({ heading: c.heading, text: c.text })),
-      };
+      })}`);
+      if (Date.now() - slice > 12) { await new Promise((r) => setTimeout(r, 0)); slice = Date.now(); }
     }
-    if (vecs.some((v) => v.length !== dims)) throw new Error('The index has vectors of different sizes; rebuild it from scratch.');
     const token = Math.floor(Math.random() * 0xffffffff) >>> 0;
     const quant = this.settings.indexQuantize === 'f32' ? 'f32' : 'int8';
     await this.app.vault.adapter.writeBinary(this.indexBinPath, encodeVectors(vecs, dims, quant, token));
-    const data = JSON.stringify({
-      version: INDEX_VERSION, token, dims, quant, embedModel: this.index.embedModel, files, imageDescs: this.index.imageDescs || {},
-    });
-    await this.app.vault.adapter.write(this.indexPath, data);
+    const head = JSON.stringify({ version: INDEX_VERSION, token, dims, quant, embedModel: this.index.embedModel, imageDescs: this.index.imageDescs || {} });
+    await this.app.vault.adapter.write(this.indexPath, `${head.slice(0, -1)},"files":{${parts.join(',')}}}`);
   }
 
   /* ------------------------------ models ----------------------------- */
@@ -556,8 +586,32 @@ export class VaultChatPlugin extends Plugin {
       throw new Error(`"${parseRef(ref).model}" runs on a remote server, but remote embedding models are turned off in settings. Choose a local embedding model or allow remote ones.`);
     }
     const { prov, model } = this.resolveRef(ref, 'embedding');
-    const vecs = await prov.embed(model, texts);
+    // A server that stops answering would otherwise hold up indexing forever. Loading a large
+    // model can take a while, so the limit is generous, and a timeout is retried once.
+    const limit = 120000;
+    let vecs;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        vecs = await withTimeout(prov.embed(model, texts), limit, `The embedding model "${model}" didn't answer within ${limit / 60000} minutes.`);
+        break;
+      } catch (e) {
+        if (!e.timeout || attempt >= 1) throw e;
+        console.warn('[vault-chat] embedding timed out, trying once more');
+      }
+    }
     return vecs.map(normalizeVec);
+  }
+
+  /** Embedding of a search query (with the model's query prefix already added); recent ones are reused. */
+  async embedQuery(text) {
+    if (!this.queryVecs) this.queryVecs = new Map();
+    const key = `${this.settings.embedModel}\n${text}`;
+    const hit = this.queryVecs.get(key);
+    if (hit) { this.queryVecs.delete(key); this.queryVecs.set(key, hit); return hit; }
+    const [v] = await this.embed([text]);
+    this.queryVecs.set(key, v);
+    if (this.queryVecs.size > 16) this.queryVecs.delete(this.queryVecs.keys().next().value);
+    return v;
   }
 
   /**
@@ -706,9 +760,14 @@ export class VaultChatPlugin extends Plugin {
     if (!this.isConfigured()) { if (!quiet) this.requireConfigured(); return; }
     if (this.indexing) { if (!quiet) new Notice('Vault chat: indexing already in progress.'); return; }
     this.indexing = true;
+    this.stopRequested = false;
+    if (this.retryTimer) { window.clearTimeout(this.retryTimer); this.retryTimer = null; }
     let notice = null;
+    let reached = false;
+    let changed = full;
     try {
       if (this.index.embedModel !== this.settings.embedModel) {
+        changed = true;
         full = true; // vectors from a different model are not comparable
         // Image descriptions don't depend on the embedding model, so keep them.
         this.index = { version: INDEX_VERSION, embedModel: this.settings.embedModel, files: {}, imageDescs: this.index.imageDescs || {} };
@@ -723,7 +782,7 @@ export class VaultChatPlugin extends Plugin {
       });
       const files = [...notes, ...others];
       const present = new Set(files.map((f) => f.path));
-      for (const p of Object.keys(this.index.files)) if (!present.has(p)) delete this.index.files[p];
+      for (const p of Object.keys(this.index.files)) if (!present.has(p)) { delete this.index.files[p]; changed = true; }
 
       const todo = files.filter((f) => {
         const e = this.index.files[f.path];
@@ -731,7 +790,8 @@ export class VaultChatPlugin extends Plugin {
       });
       this.flat = null;
       if (!todo.length) {
-        await this.saveIndex();
+        // Saving rewrites the whole index: only when something was removed or reset.
+        if (changed) await this.saveIndex();
         const s = this.stats();
         this.setStatus(this.statusLine());
         if (!quiet) new Notice('Vault chat: index is up to date.');
@@ -740,21 +800,23 @@ export class VaultChatPlugin extends Plugin {
 
       // Check Ollama is reachable before a long run.
       await this.embed(['ping']);
+      reached = true;
+      this.retryDelay = 0;
 
       const n = { note: 0, canvas: 0, pdf: 0, image: 0 };
       for (const f of todo) n[fileKind(f)]++;
       const todoImages = n.image;
       const what = this.countsText({ notes: n.note, canvases: n.canvas, pdfs: n.pdf, images: n.image });
-      if (!quiet || todo.length > 20 || todoImages) notice = new Notice(`Vault chat: indexing ${what}…`, 0);
+      if (!quiet || todo.length > 20 || todoImages) notice = this.progressNotice(`Vault chat: indexing ${what}…`);
       // A big first run: names and properties first (one short embedding per file), so search
       // works within a minute or two; the contents follow and replace them.
       const fresh = todo.filter((f) => !this.index.files[f.path]);
       if (this.settings.quickFirst !== false && fresh.length >= 30) {
-        if (notice) notice.setMessage(`Vault chat: quick index of ${fresh.length} names and properties…`);
+        if (notice) notice.set(`Vault chat: quick index of ${fresh.length} names and properties…`);
         await this.quickIndex(fresh, (done, total) => {
           const msg = `Vault chat: names and properties ${done}/${total}`;
           this.setStatus(msg);
-          if (notice) notice.setMessage(msg + '…');
+          if (notice) notice.set(msg + '…');
         });
         await this.saveIndex();
         this.flat = null;
@@ -768,7 +830,7 @@ export class VaultChatPlugin extends Plugin {
         const eta = left == null ? '' : left < 60 ? ', under a minute left' : `, about ${Math.round(left / 60)} min left`;
         const msg = `Vault chat: indexing ${done}/${total} (${Math.floor(frac * 100)}%${eta})`;
         this.setStatus(msg);
-        if (notice) notice.setMessage(msg + '…');
+        if (notice) notice.set(msg + '…');
       });
       await this.saveIndex();
       const s = this.stats();
@@ -776,16 +838,63 @@ export class VaultChatPlugin extends Plugin {
       if (notice) { notice.hide(); notice = null; }
       if (!quiet || todo.length > 20 || todoImages) new Notice(`Vault chat: indexed ${what} (${s.chunks} chunks total).`);
     } catch (e) {
+      if (notice) notice.hide();
+      if (e.stopped) {
+        try { await this.saveIndex(); } catch (_) { /* ignore */ }
+        this.setStatus(this.statusLine());
+        new Notice('Vault chat: indexing stopped. What was done is kept; "Update index" continues from there.', 8000);
+        return;
+      }
+      if (quiet && !reached) {
+        // Startup or background run and the model server isn't answering (often: Ollama isn't
+        // running yet). No pop-up: say so in the status bar and try again later.
+        this.retryDelay = Math.min(10, (this.retryDelay || 0.5) * 2); // 1, 2, 4, 8, 10 minutes
+        console.warn(`[vault-chat] model server not reachable, retrying in ${this.retryDelay} min:`, e.message);
+        this.setStatus(`Vault chat: model server not reachable (retrying in ${this.retryDelay} min)`);
+        this.statusEl.setAttr('aria-label', e.message);
+        this.retryTimer = window.setTimeout(() => { this.retryTimer = null; this.buildIndex({ quiet: true }); }, this.retryDelay * 60000);
+        return;
+      }
       console.error('[vault-chat] indexing failed', e);
       // Keep what was indexed before the failure; the next run continues from there.
       try { await this.saveIndex(); } catch (_) { /* ignore */ }
-      if (notice) notice.hide();
       this.setStatus('Vault chat: index error');
       new Notice(`Vault chat: indexing failed — ${e.message}\nIs Ollama running and is "${this.settings.embedModel}" pulled?`, 10000);
     } finally {
       this.flat = null;
       this.indexing = false;
+      this.stopRequested = false;
     }
+  }
+
+  /** Ask a running index build or update to stop at the next step (what's done is kept). */
+  stopIndexing() {
+    if (!this.indexing) { new Notice('Vault chat: not indexing right now.'); return; }
+    this.stopRequested = true;
+    this.setStatus('Vault chat: stopping indexing…');
+  }
+
+  /** Throws when stopIndexing() was called. */
+  checkStop() {
+    if (this.stopRequested) throw Object.assign(new Error('Indexing stopped.'), { stopped: true });
+  }
+
+  /** A notice that stays while indexing runs, with its progress and a Stop button. */
+  progressNotice(text) {
+    if (typeof document === 'undefined') {
+      const n = new Notice(text, 0);
+      return { set: (t) => n.setMessage(t), hide: () => n.hide() };
+    }
+    const frag = document.createDocumentFragment();
+    const msg = document.createElement('div');
+    msg.textContent = text;
+    const btn = document.createElement('button');
+    btn.textContent = 'Stop';
+    btn.className = 'vco-notice-stop';
+    btn.addEventListener('click', (e) => { e.stopPropagation(); this.stopIndexing(); btn.disabled = true; btn.textContent = 'Stopping…'; });
+    frag.append(msg, btn);
+    const n = new Notice(frag, 0);
+    return { set: (t) => { msg.textContent = t; }, hide: () => n.hide() };
   }
 
   /* ---------------------------- web search ---------------------------- */
@@ -932,6 +1041,7 @@ export class VaultChatPlugin extends Plugin {
     let next = 0; let failed = null;
     const worker = async () => {
       while (!failed && next < batches.length) {
+        if (this.stopRequested) { try { this.checkStop(); } catch (e) { failed = failed || e; } return; }
         const batch = batches[next++];
         let vecs;
         try { vecs = await this.embed(batch.map((x) => x.text)); } catch (e) { failed = failed || e; return; }
@@ -963,7 +1073,7 @@ export class VaultChatPlugin extends Plugin {
         this.index.files[x.file.path] = { mtime: x.file.stat.mtime, kind: x.kind, quick: true, chunks: [Object.assign({ vec: vecs[i] }, x.chunk)] };
       });
       done += batch.length;
-      this.flat = null;
+      this.touchFlat();
       onProgress(done, items.length);
     });
   }
@@ -999,7 +1109,7 @@ export class VaultChatPlugin extends Plugin {
       };
       done++;
       doneW += (job.w || 0) - (job.credited || 0);
-      this.flat = null;
+      this.touchFlat();
     };
 
     // Text files go through in windows: read and chunk a window, embed what's new in parallel
@@ -1009,6 +1119,7 @@ export class VaultChatPlugin extends Plugin {
     const WINDOW = EMBED_BATCH * parallel * 8;
     let reused = 0; let embedded = 0;
     for (let at = 0; at < textFiles.length;) {
+      this.checkStop();
       const jobs = []; const queue = [];
       while (at < textFiles.length && queue.length < WINDOW) {
         const file = textFiles[at++];
@@ -1086,6 +1197,7 @@ export class VaultChatPlugin extends Plugin {
     let sinceImageSave = 0;
     for (const file of imageFiles) {
       if (!this.imagesEnabled()) break; // turned off mid-run
+      if (this.stopRequested) { await flush(); this.checkStop(); }
       let desc;
       try {
         desc = await this.getImageDescription(file);
@@ -1152,17 +1264,20 @@ export class VaultChatPlugin extends Plugin {
       .map((p) => this.app.vault.getAbstractFileByPath(p))
       .filter((f) => this.isIndexable(f));
     this.indexing = true;
+    this.stopRequested = false;
     try {
       if (files.length) await this.indexFiles(files, () => {});
       this.saveIndexSoon();
-      const s = this.stats();
       this.setStatus(this.statusLine());
     } catch (e) {
+      this.saveIndexSoon();
+      if (e.stopped) { this.setStatus(this.statusLine()); return; }
       console.warn('[vault-chat] background update failed', e);
       this.setStatus('Vault chat: update failed (Ollama?)');
     } finally {
       this.flat = null;
       this.indexing = false;
+      this.stopRequested = false;
     }
   }
 
@@ -1172,8 +1287,19 @@ export class VaultChatPlugin extends Plugin {
    * The searchable view of the index, rebuilt after the index changes: one entry per chunk, the
    * vectors in the same order, and a keyword index built the first time it's needed.
    */
+  /**
+   * The index changed, but a slightly old search view is fine for a few seconds: while indexing
+   * stores file after file, searches would otherwise rebuild it each time.
+   */
+  touchFlat() {
+    if (this.flat) this.flatStale = true;
+  }
+
   getFlat() {
+    if (this.flat && this.flatStale && !(this.indexing && Date.now() - (this.flatBuilt || 0) < 5000)) this.flat = null;
     if (!this.flat) {
+      this.flatStale = false;
+      this.flatBuilt = Date.now();
       const flat = [];
       for (const [path, f] of Object.entries(this.index.files)) {
         // Files from the quick first pass: say that the contents aren't indexed yet.
@@ -1224,6 +1350,8 @@ export class VaultChatPlugin extends Plugin {
   buildKeywordIndexInBackground() {
     if (this.kwBuild || this.settings.keywordSearch === false) return this.kwBuild;
     this.kwBuild = (async () => {
+      await Promise.resolve();
+      this.refreshIdleStatus();
       const started = Date.now();
       if (!this.kw) this.kw = new Bm25Index();
       for (;;) {
@@ -1235,7 +1363,7 @@ export class VaultChatPlugin extends Plugin {
         if (ok && this.flat === target) { this.kwFor = target; break; }
       }
       console.log(`[vault-chat] keyword index ready: ${this.kw.n} chunks in ${((Date.now() - started) / 1000).toFixed(1)} s`);
-    })().catch((e) => console.warn('[vault-chat] keyword index failed', e)).finally(() => { this.kwBuild = null; });
+    })().catch((e) => console.warn('[vault-chat] keyword index failed', e)).finally(() => { this.kwBuild = null; this.refreshIdleStatus(); });
     return this.kwBuild;
   }
 
@@ -1276,7 +1404,12 @@ export class VaultChatPlugin extends Plugin {
    * The result has a `.meta` with the semantic score statistics and each file's best score, used
    * to judge whether the open window is related.
    */
-  async search(query, k, { relevance = 'off', perNote = 0, filters = null } = {}) {
+  /**
+   * @param {string} query
+   * @param {number} k
+   * @param {{ relevance?: string, perNote?: number, filters?: any, onStatus?: (text: string) => void }} [opts]
+   */
+  async search(query, k, { relevance = 'off', perNote = 0, filters = null, onStatus } = {}) {
     const flat = this.getFlat();
     const empty = Object.assign([], { meta: { n: 0, bestByPath: new Map(), z: () => 0, best: 0 } });
     if (!flat.length) return empty;
@@ -1284,7 +1417,7 @@ export class VaultChatPlugin extends Plugin {
     const mask = this.filterMask(flat, filters);
     if (mask && !mask.some((x) => x)) return empty;
     const { query: qp } = embedPrefixes(s.embedModel);
-    const [qv] = await this.embed([qp + query]);
+    const qv = await this.embedQuery(qp + query);
     const vec = scoreVectors(qv, this.flatVecs, mask);
     const kwWeight = s.keywordSearch === false ? 0 : Math.max(0, Math.min(2, Number(s.keywordWeight ?? 1)));
     const kwIndex = kwWeight > 0 ? await this.keywordIndex() : null;
@@ -1295,14 +1428,17 @@ export class VaultChatPlugin extends Plugin {
       vec, kw, relevance, kwWeight, limit: pool,
       pathOf: (i) => flat[i].path,
       linkGraph: this.app.metadataCache.resolvedLinks,
-      linkBoost: Math.max(0, Number(s.linkBoost ?? 0.5)),
+      linkBoost: Math.max(0, Number(s.linkBoost ?? 0)),
     });
     let list = ids;
     if (perNote > 0) {
       const count = new Map();
       list = list.filter((i) => { const c = (count.get(flat[i].path) || 0) + 1; count.set(flat[i].path, c); return c <= perNote; });
     }
-    if (rerankOn && list.length > 1) list = await this.rerank(query, list.map((i) => flat[i]), list);
+    if (rerankOn && list.length > 1) {
+      if (onStatus) onStatus('Reranking the matches…');
+      list = await this.rerank(query, list.map((i) => flat[i]), list);
+    }
     const bestByPath = new Map();
     flat.forEach((c, i) => { const v = vec[i]; if (Number.isFinite(v) && !(bestByPath.get(c.path) >= v)) bestByPath.set(c.path, v); });
     const hits = /** @type {any} */ (list.slice(0, k).map((i) => Object.assign({ score: vec[i], keywordScore: kw ? kw[i] : 0 }, flat[i])));

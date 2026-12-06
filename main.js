@@ -254,6 +254,16 @@ function splitThinking(text) {
   return { thinking, rest: rest.trim() };
 }
 __name(splitThinking, "splitThinking");
+function settingsToSave(settings, defaults) {
+  const out = {};
+  for (const [k, v] of Object.entries(settings)) {
+    if (v === void 0) continue;
+    if (k in defaults && JSON.stringify(v) === JSON.stringify(defaults[k])) continue;
+    out[k] = v;
+  }
+  return out;
+}
+__name(settingsToSave, "settingsToSave");
 
 // src/canvas.js
 function canvasCardLabel(n) {
@@ -860,6 +870,155 @@ ${exchanges}
 
 Write an updated summary of the whole conversation in at most 150 words: what the user is working on, decisions made, facts established, and open questions. Plain text, no preamble.`, "MEMORY_SUMMARY_PROMPT");
 var NUDGE_PROMPT = "(Plugin check) You called no tool, so nothing changed. If a change was asked for, call the right tool now. Otherwise just answer.";
+
+// src/stream-render.js
+function latestQueue(run, { minGap = 0, wait = /* @__PURE__ */ __name((ms) => new Promise((r) => setTimeout(r, ms)), "wait") } = {}) {
+  let next = null;
+  let loop = null;
+  let lastStart = 0;
+  const drain = /* @__PURE__ */ __name(async () => {
+    while (next) {
+      const gap = lastStart + minGap - Date.now();
+      if (gap > 0) await wait(gap);
+      const job = next;
+      next = null;
+      if (!job) break;
+      lastStart = Date.now();
+      try {
+        await run(job.value);
+      } catch (e) {
+        console.error("[vault-chat] render failed", e);
+      }
+    }
+    loop = null;
+  }, "drain");
+  return {
+    /** Ask for a render of `value` (replaces any render still waiting). */
+    request(value) {
+      next = { value };
+      if (!loop) loop = drain();
+    },
+    /** Render `value` now (after the running job) and resolve once it is on screen. */
+    async flush(value) {
+      next = { value };
+      lastStart = 0;
+      while (loop) await loop;
+      if (next) {
+        loop = drain();
+        await loop;
+      }
+    },
+    /** Resolves when nothing is running or waiting. */
+    async idle() {
+      while (loop) await loop;
+    },
+    get busy() {
+      return !!loop;
+    }
+  };
+}
+__name(latestQueue, "latestQueue");
+function splitBlocks(md) {
+  const lines = String(md || "").split("\n");
+  const blocks = [];
+  let cur = [];
+  let fence = null;
+  let math = false;
+  for (const line of lines) {
+    const t = line.trim();
+    if (fence) {
+      cur.push(line);
+      if (t.startsWith(fence) && t.slice(fence.length).trim() === "") fence = null;
+      continue;
+    }
+    if (math) {
+      cur.push(line);
+      if (t.endsWith("$$")) math = false;
+      continue;
+    }
+    const f = /^(`{3,}|~{3,})/.exec(t);
+    if (f) {
+      fence = f[1];
+      cur.push(line);
+      continue;
+    }
+    if (t.startsWith("$$") && !(t.length > 2 && t.endsWith("$$"))) {
+      math = true;
+      cur.push(line);
+      continue;
+    }
+    if (t === "") {
+      if (cur.length) {
+        blocks.push(cur.join("\n"));
+        cur = [];
+      }
+      continue;
+    }
+    cur.push(line);
+  }
+  const done = !cur.length && !fence && !math;
+  if (cur.length) blocks.push(cur.join("\n"));
+  return { blocks, done };
+}
+__name(splitBlocks, "splitBlocks");
+function needsWholeRender(md) {
+  return /\[\^[^\]\n]+\]|^\s{0,3}\[[^\]\n]+\]:\s|^\s*([-*+]|\d+[.)])\s[^\n]*\n\s*\n\s*([-*+]|\d+[.)])\s/m.test(md);
+}
+__name(needsWholeRender, "needsWholeRender");
+var _BlockRenderer = class _BlockRenderer {
+  /**
+   * @param {HTMLElement} el
+   * @param {(md: string, el: HTMLElement) => Promise<(() => void) | void>} render
+   */
+  constructor(el, render) {
+    this.el = el;
+    this.render = render;
+    this.parts = [];
+    this.whole = false;
+  }
+  /** Show `md`. With final, texts that need it are rendered as a whole once. */
+  async update(md, { final = false } = {}) {
+    const doc = this.el.ownerDocument;
+    if (final && needsWholeRender(md)) {
+      if (this.whole && this.parts.length === 1 && this.parts[0].src === md) return;
+      await this.replaceFrom(0, [md], doc);
+      this.whole = true;
+      return;
+    }
+    this.whole = false;
+    const { blocks } = splitBlocks(md);
+    let same = 0;
+    while (same < blocks.length && same < this.parts.length && this.parts[same].src === blocks[same]) same++;
+    if (same === blocks.length && same === this.parts.length) return;
+    await this.replaceFrom(same, blocks.slice(same), doc);
+  }
+  /** Render `srcs` as new parts in place of the parts from index `from` on. */
+  async replaceFrom(from, srcs, doc) {
+    const fresh = [];
+    for (const src of srcs) {
+      const box = doc.createElement("div");
+      box.className = "vco-block";
+      const dispose = await this.render(src, box);
+      fresh.push({ src, el: box, dispose });
+    }
+    const old = this.parts.splice(from, Infinity, ...fresh);
+    const anchor = old.length ? old[0].el : null;
+    for (const p of fresh) this.el.insertBefore(p.el, anchor && anchor.parentNode === this.el ? anchor : null);
+    for (const p of old) {
+      p.el.remove();
+      if (typeof p.dispose === "function") p.dispose();
+    }
+  }
+  clear() {
+    for (const p of this.parts) {
+      p.el.remove();
+      if (typeof p.dispose === "function") p.dispose();
+    }
+    this.parts = [];
+  }
+};
+__name(_BlockRenderer, "BlockRenderer");
+var BlockRenderer = _BlockRenderer;
 
 // src/indexing.js
 var import_obsidian = require("obsidian");
@@ -5454,7 +5613,7 @@ var _ChatView = class _ChatView extends import_obsidian7.ItemView {
       for (const a of m.actions) this.renderAction(acts, { kind: a.kind, label: a.label, path: a.path });
     }
     const seg = el.body.createDiv({ cls: "vco-seg markdown-rendered" });
-    await this.renderAnswer(seg, m.text || "(no answer)");
+    await this.renderAnswer(seg, m.text || "(no answer)", "", { final: true });
     const register = new SourceRegister();
     for (const src of m.sources || []) register.items.push(Object.assign({ key: `${src.url || src.path}#${register.items.length}` }, src));
     this.linkCitations(el.body, register);
@@ -5499,7 +5658,13 @@ var _ChatView = class _ChatView extends import_obsidian7.ItemView {
    * fold stays the same element (clicks and scrolling keep working), its text follows the end only
    * while you're at the bottom of it, and the answer is only re-rendered when it changed.
    */
-  async renderAnswer(el, text, suffix = "") {
+  /**
+   * @param {any} el
+   * @param {string} text
+   * @param {string} [suffix]
+   * @param {{ final?: boolean }} [opts] final: the text is complete (see BlockRenderer.update)
+   */
+  async renderAnswer(el, text, suffix = "", { final = false } = {}) {
     const { thinking, rest } = splitThinking(text);
     const child = /* @__PURE__ */ __name((cls) => Array.from(el.children).find((c) => c.classList.contains(cls)) || null, "child");
     let d = child("vco-thinking");
@@ -5528,16 +5693,35 @@ var _ChatView = class _ChatView extends import_obsidian7.ItemView {
     const md = rest + suffix;
     if (md) {
       if (!ans) ans = el.createDiv({ cls: "vco-answer" });
-      if (ans.vcoMd !== md) {
-        ans.vcoMd = md;
-        await this.renderMarkdown(ans, md);
-      }
-    } else if (ans) ans.remove();
+      if (!ans.vcoBlocks) ans.vcoBlocks = new BlockRenderer(ans, (src, box) => this.renderMarkdownInto(box, src));
+      await ans.vcoBlocks.update(md, { final });
+    } else if (ans) {
+      if (ans.vcoBlocks) ans.vcoBlocks.clear();
+      ans.remove();
+    }
   }
-  async renderMarkdown(el, md) {
-    el.empty();
-    if (import_obsidian7.MarkdownRenderer.render) await import_obsidian7.MarkdownRenderer.render(this.app, md, el, "", this);
-    else await import_obsidian7.MarkdownRenderer.renderMarkdown(md, el, "", this);
+  /**
+   * Render Markdown into an empty element, with its own child component (embeds and other
+   * renderers register on it), so replacing the element can release them. Returns the release.
+   */
+  async renderMarkdownInto(el, md) {
+    const owner = this.addChild(new import_obsidian7.Component());
+    if (import_obsidian7.MarkdownRenderer.render) await import_obsidian7.MarkdownRenderer.render(this.app, md, el, "", owner);
+    else await import_obsidian7.MarkdownRenderer.renderMarkdown(md, el, "", owner);
+    return () => this.removeChild(owner);
+  }
+  /**
+   * A render queue for one streamed reply: renders never overlap, and each one shows the newest
+   * text (see latestQueue). Jobs are functions returning { el, text, suffix, final }, read when the
+   * render starts, so a fast stream doesn't copy its text on every token.
+   */
+  answerQueue() {
+    return latestQueue(async (get) => {
+      const { el, text, suffix = "", final = false } = get();
+      if (!el || !el.isConnected) return;
+      await this.renderAnswer(el, text, suffix, { final });
+      this.scrollDown();
+    }, { minGap: 80 });
   }
   /** Follow new content only while you're at the bottom; force when you send something. */
   scrollDown(force = false) {
@@ -5580,7 +5764,11 @@ var _ChatView = class _ChatView extends import_obsidian7.ItemView {
    * Build the vault context for one question: only excerpts that are relevant to it, and the open
    * note only when the question is about it. Returns { context, sources, activeRelevant }.
    */
-  async buildContext(question) {
+  /**
+   * @param {string} question
+   * @param {{ onStatus?: (text: string) => void }} [opts] onStatus: progress text (e.g. while reranking)
+   */
+  async buildContext(question, { onStatus } = {}) {
     const p = this.plugin;
     const parts = [];
     const sources = [];
@@ -5595,7 +5783,7 @@ var _ChatView = class _ChatView extends import_obsidian7.ItemView {
       const asked = inlineQuery.replace(/@\[\[([^\]|#]+)[^\]]*\]\]/g, "$1").replace(/(^|\s)@(?:[^\s@[\]/]+\/)+/g, "$1").trim() || inlineQuery;
       const q = prev.length && asked.length < 80 ? `${prev[0]}
 ${asked}` : asked;
-      hits = await p.search(q, Number(p.settings.topK), { relevance, perNote: Number(p.settings.maxPerNote) || 0, filters });
+      hits = await p.search(q, Number(p.settings.topK), { relevance, perNote: Number(p.settings.maxPerNote) || 0, filters, onStatus });
       if (filters) parts.push(`(Vault excerpts are limited to: ${Object.entries(filters).map(([k, v]) => `${k} ${[].concat(v).join(", ")}`).join("; ")}.)`);
     }
     const pinned = /* @__PURE__ */ new Set();
@@ -5714,14 +5902,12 @@ ${h.text}`);
     const changedFiles = /* @__PURE__ */ new Set();
     const shownActions = [];
     let seg = null;
-    let scheduled = false;
     let histQuestion = question;
-    const render = /* @__PURE__ */ __name(async () => {
-      scheduled = false;
-      if (!seg) return;
-      await this.renderAnswer(seg, hideToolMarkup(answer));
-      this.scrollDown();
-    }, "render");
+    const queue = this.answerQueue();
+    const live = /* @__PURE__ */ __name(() => {
+      const el = seg;
+      return () => ({ el, text: hideToolMarkup(answer) });
+    }, "live");
     try {
       let context = "";
       let sources = [];
@@ -5729,7 +5915,7 @@ ${h.text}`);
       let openWindow = null;
       if (this.useVault || p.settings.includeActiveNote) {
         if (this.useVault && !p.stats().files && !allowEdits) throw new Error(p.settings.autoIndex ? "The vault is still being indexed. Try again in a moment." : 'The vault is not indexed yet. Run "Update index" from the command palette, or turn on "Keep index up to date automatically" in settings.');
-        if (p.stats().files || !this.useVault) ({ context, sources, activeRelevant, openWindow } = await this.buildContext(question));
+        if (p.stats().files || !this.useVault) ({ context, sources, activeRelevant, openWindow } = await this.buildContext(question, { onStatus: /* @__PURE__ */ __name((t) => status.setText(t), "onStatus") }));
       }
       const register = new SourceRegister();
       for (const src of sources) register.add(Object.assign({ via: "context" }, src));
@@ -5774,11 +5960,10 @@ ${await p.describeImage(img.b64, imageQuestionPrompt(question))}`);
           throw new Error(`"${p.settings.chatModel}" can't see images. Choose a Vision model in settings, or a chat model that supports images.`);
         }
       }
-      const chatCaps = await p.getModelCaps(p.settings.chatModel);
-      this.tools.canSeeImages = chatCaps && chatCaps.includes("vision") ? "chat" : p.settings.visionModel ? "vision" : false;
+      const caps = await p.getModelCaps(p.settings.chatModel);
+      this.tools.canSeeImages = caps && caps.includes("vision") ? "chat" : p.settings.visionModel ? "vision" : false;
       const tools = this.tools.definitions(allowEdits);
       const toolNames = tools.map((t) => t.function.name);
-      const caps = await p.getModelCaps(p.settings.chatModel);
       let native = p.settings.toolMode !== "text" && !(caps && !caps.includes("tools")) && !(p.noNativeTools || /* @__PURE__ */ new Set()).has(p.settings.chatModel);
       const buildSystem = /* @__PURE__ */ __name(() => p.settings.systemPrompt + toolReference(tools, { editsOn: allowEdits, disabled: allowEdits ? this.tools.disabledToolNames() : [], native }) + (allowEdits ? AGENT_PROMPT : READONLY_PROMPT) + (toolNames.includes("web_search") ? WEB_PROMPT : ""), "buildSystem");
       const system = buildSystem();
@@ -5860,10 +6045,7 @@ ${imageContext})`;
         const onPiece = /* @__PURE__ */ __name((piece) => {
           answer += piece;
           status.hide();
-          if (!scheduled) {
-            scheduled = true;
-            window.setTimeout(render, 80);
-          }
+          queue.request(live());
         }, "onPiece");
         try {
           res = await p.chat(msgs, onPiece, this.abort.signal, native ? tools : null);
@@ -5886,7 +6068,11 @@ ${imageContext})`;
             answer = parsed.text;
           }
         }
-        await render();
+        {
+          const el = seg;
+          const text = hideToolMarkup(answer);
+          await queue.flush(() => ({ el, text, final: true }));
+        }
         if (!answer.trim()) {
           seg.remove();
           seg = null;
@@ -5981,8 +6167,11 @@ ${result}`, images: toolImages });
     } catch (e) {
       status.remove();
       if (e.name === "AbortError") {
-        if (answer && seg) await this.renderAnswer(seg, answer, "\n\n*(stopped)*");
-        else a.body.createDiv({ cls: "vco-pending", text: "(stopped)" });
+        if (answer && seg) {
+          const el = seg;
+          const text = hideToolMarkup(answer);
+          await queue.flush(() => ({ el, text, suffix: "\n\n*(stopped)*", final: true }));
+        } else a.body.createDiv({ cls: "vco-pending", text: "(stopped)" });
         if (finalParts.length || answer || actionLog.length) {
           this.history.push({ role: "user", content: histQuestion });
           this.history.push({ role: "assistant", content: (finalParts.join("\n\n") || answer) + (actionLog.length ? `
@@ -6034,7 +6223,7 @@ You: ${ans}`;
         const vecs = await p.embed(todo.map((i) => doc + this.pairText(i, 1200)));
         todo.forEach((i, j) => this.turnVecs.set(i, vecs[j]));
       }
-      [qv] = await p.embed([query + question]);
+      qv = await p.embedQuery(query + question);
     } catch (e) {
       console.warn("[vault-chat] conversation memory skipped:", e.message);
       return [];
@@ -6294,18 +6483,12 @@ ${text}`);
     step("Writing the report\u2026");
     const seg = a.body.createDiv({ cls: "vco-seg markdown-rendered" });
     let md = "";
-    let scheduled = false;
-    const render = /* @__PURE__ */ __name(async () => {
-      scheduled = false;
-      await this.renderAnswer(seg, md);
-      this.scrollDown();
+    const queue = this.answerQueue();
+    const schedule = /* @__PURE__ */ __name(() => queue.request(() => ({ el: seg, text: md })), "schedule");
+    const render = /* @__PURE__ */ __name((final = false) => {
+      const text = md;
+      return queue.flush(() => ({ el: seg, text, final }));
     }, "render");
-    const schedule = /* @__PURE__ */ __name(() => {
-      if (!scheduled) {
-        scheduled = true;
-        window.setTimeout(render, 80);
-      }
-    }, "schedule");
     const prompt = RESEARCH_REPORT_PROMPT(question, findings.join("\n\n"));
     const mode = p.settings.researchReportThinking || "short";
     const thinkingOn = mode !== "off" && !!await p.thinkSetting(p.settings.chatModel);
@@ -6356,7 +6539,7 @@ ${notes}`, { think: false }, (piece) => {
     }
     const thought = reasoning();
     md = (thought ? `<think>${thought}</think>` : "") + report;
-    await render();
+    await render(true);
     status.remove();
     const used = this.usedSources(report, register, [], null);
     if (used.any) this.renderSources(a.wrap, used);
@@ -7138,6 +7321,13 @@ var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian9.Plugin {
     this.indexing = false;
     this.pendingPaths = /* @__PURE__ */ new Set();
     this.pendingTimer = null;
+    this.stopRequested = false;
+    this.queryVecs = /* @__PURE__ */ new Map();
+    this.retryDelay = 0;
+    this.retryTimer = null;
+    this.register(() => {
+      if (this.retryTimer) window.clearTimeout(this.retryTimer);
+    });
     this.chats = new ChatStore(this);
     this.statusEl = this.addStatusBarItem();
     this.statusEl.addClass("vco-status");
@@ -7147,6 +7337,7 @@ var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian9.Plugin {
     if (import_obsidian9.Platform && import_obsidian9.Platform.isDesktopApp) this.addCommand({ id: "install-ollama", name: "Install Ollama and models", callback: /* @__PURE__ */ __name(() => new OllamaSetupModal(this.app, this).open(), "callback") });
     this.addCommand({ id: "update-index", name: "Update index (changed notes only)", callback: /* @__PURE__ */ __name(() => this.buildIndex({ full: false }), "callback") });
     this.addCommand({ id: "rebuild-index", name: "Rebuild index from scratch", callback: /* @__PURE__ */ __name(() => this.buildIndex({ full: true }), "callback") });
+    this.addCommand({ id: "stop-indexing", name: "Stop indexing", callback: /* @__PURE__ */ __name(() => this.stopIndexing(), "callback") });
     this.addCommand({ id: "show-tools", name: "Show the tools the model can use", callback: /* @__PURE__ */ __name(() => new ToolListModal(this.app, this).open(), "callback") });
     this.addCommand({ id: "show-tool-log", name: "Show recent tool calls", callback: /* @__PURE__ */ __name(() => new ToolLogModal(this.app, this).open(), "callback") });
     for (const [kind, name] of Object.entries(SELECTION_ACTIONS)) {
@@ -7454,8 +7645,9 @@ var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian9.Plugin {
       await this.saveSettings();
     }
   }
+  /** Only values that differ from the defaults are written, so a later default change reaches you. */
   async saveSettings() {
-    await this.saveData(this.settings);
+    await this.saveData(settingsToSave(this.settings, DEFAULT_SETTINGS));
   }
   get indexPath() {
     return (0, import_obsidian9.normalizePath)(`${this.manifest.dir}/index.json`);
@@ -7536,7 +7728,11 @@ var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian9.Plugin {
     return parts.join(", ");
   }
   statusLine() {
-    return `Vault chat: ${this.countsText()} indexed`;
+    return `Vault chat: ${this.countsText()} indexed${this.kwBuild ? " \xB7 keyword search warming up\u2026" : ""}`;
+  }
+  /** The idle status line, unless indexing is showing its progress. */
+  refreshIdleStatus() {
+    if (!this.indexing && this.isConfigured()) this.setStatus(this.statusLine());
   }
   imagesEnabled() {
     return !!(this.settings.indexImages && this.settings.visionModel);
@@ -7583,8 +7779,12 @@ var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian9.Plugin {
     return isImageExt(file.extension) && !this.isExcluded(file.path) && !(file.stat && file.stat.size > maxMB * 1e6);
   }
   isExcluded(path) {
-    const prefixes = this.settings.excludedFolders.split(/[\n,]/).map((s) => s.trim().replace(/^\/+|\/+$/g, "")).filter(Boolean);
-    return prefixes.some((p) => path === p || path.startsWith(p + "/"));
+    const raw = String(this.settings.excludedFolders || "");
+    if (this.excludedFor !== raw) {
+      this.excludedFor = raw;
+      this.excludedPrefixes = raw.split(/[\n,]/).map((s) => s.trim().replace(/^\/+|\/+$/g, "")).filter(Boolean);
+    }
+    return this.excludedPrefixes.some((p) => path === p || path.startsWith(p + "/"));
   }
   /* ---------------------------- index I/O ---------------------------- */
   async loadIndex() {
@@ -7628,42 +7828,46 @@ var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian9.Plugin {
    * a quarter of the size of float32 with practically the same search results). Both carry the
    * same random token so a half-finished save is detected on load.
    */
-  async saveIndex() {
+  saveIndex() {
     if (this.saveTimer) {
       window.clearTimeout(this.saveTimer);
       this.saveTimer = null;
     }
-    const files = {};
+    const run = (this.saveChain || Promise.resolve()).then(() => this.writeIndex());
+    this.saveChain = run.catch(() => {
+    });
+    return run;
+  }
+  async writeIndex() {
+    const entries = Object.entries(this.index.files);
+    const parts = [];
     const vecs = [];
     let dims = 0;
-    for (const [path, f] of Object.entries(this.index.files)) {
+    let slice = Date.now();
+    for (const [path, f] of entries) {
       const chunks = f.chunks.filter((c) => c.vec && c.vec.length);
       for (const c of chunks) {
         if (!dims) dims = c.vec.length;
+        if (c.vec.length !== dims) throw new Error("The index has vectors of different sizes; rebuild it from scratch.");
         vecs.push(c.vec);
       }
-      files[path] = {
+      parts.push(`${JSON.stringify(path)}:${JSON.stringify({
         mtime: f.mtime,
         kind: f.kind || "note",
         noText: f.noText || void 0,
         quick: f.quick || void 0,
         chunks: chunks.map((c) => ({ heading: c.heading, text: c.text }))
-      };
+      })}`);
+      if (Date.now() - slice > 12) {
+        await new Promise((r) => setTimeout(r, 0));
+        slice = Date.now();
+      }
     }
-    if (vecs.some((v) => v.length !== dims)) throw new Error("The index has vectors of different sizes; rebuild it from scratch.");
     const token = Math.floor(Math.random() * 4294967295) >>> 0;
     const quant = this.settings.indexQuantize === "f32" ? "f32" : "int8";
     await this.app.vault.adapter.writeBinary(this.indexBinPath, encodeVectors(vecs, dims, quant, token));
-    const data = JSON.stringify({
-      version: INDEX_VERSION,
-      token,
-      dims,
-      quant,
-      embedModel: this.index.embedModel,
-      files,
-      imageDescs: this.index.imageDescs || {}
-    });
-    await this.app.vault.adapter.write(this.indexPath, data);
+    const head = JSON.stringify({ version: INDEX_VERSION, token, dims, quant, embedModel: this.index.embedModel, imageDescs: this.index.imageDescs || {} });
+    await this.app.vault.adapter.write(this.indexPath, `${head.slice(0, -1)},"files":{${parts.join(",")}}}`);
   }
   /* ------------------------------ models ----------------------------- */
   async embed(texts) {
@@ -7672,8 +7876,34 @@ var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian9.Plugin {
       throw new Error(`"${parseRef(ref).model}" runs on a remote server, but remote embedding models are turned off in settings. Choose a local embedding model or allow remote ones.`);
     }
     const { prov, model } = this.resolveRef(ref, "embedding");
-    const vecs = await prov.embed(model, texts);
+    const limit = 12e4;
+    let vecs;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        vecs = await withTimeout(prov.embed(model, texts), limit, `The embedding model "${model}" didn't answer within ${limit / 6e4} minutes.`);
+        break;
+      } catch (e) {
+        if (!e.timeout || attempt >= 1) throw e;
+        console.warn("[vault-chat] embedding timed out, trying once more");
+      }
+    }
     return vecs.map(normalizeVec);
+  }
+  /** Embedding of a search query (with the model's query prefix already added); recent ones are reused. */
+  async embedQuery(text) {
+    if (!this.queryVecs) this.queryVecs = /* @__PURE__ */ new Map();
+    const key = `${this.settings.embedModel}
+${text}`;
+    const hit = this.queryVecs.get(key);
+    if (hit) {
+      this.queryVecs.delete(key);
+      this.queryVecs.set(key, hit);
+      return hit;
+    }
+    const [v] = await this.embed([text]);
+    this.queryVecs.set(key, v);
+    if (this.queryVecs.size > 16) this.queryVecs.delete(this.queryVecs.keys().next().value);
+    return v;
   }
   /**
    * Streams a chat completion with the chosen chat model; calls onToken(text) per piece.
@@ -7823,9 +8053,17 @@ var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian9.Plugin {
       return;
     }
     this.indexing = true;
+    this.stopRequested = false;
+    if (this.retryTimer) {
+      window.clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
     let notice = null;
+    let reached = false;
+    let changed = full;
     try {
       if (this.index.embedModel !== this.settings.embedModel) {
+        changed = true;
         full = true;
         this.index = { version: INDEX_VERSION, embedModel: this.settings.embedModel, files: {}, imageDescs: this.index.imageDescs || {} };
       }
@@ -7838,32 +8076,37 @@ var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian9.Plugin {
       });
       const files = [...notes, ...others];
       const present = new Set(files.map((f) => f.path));
-      for (const p of Object.keys(this.index.files)) if (!present.has(p)) delete this.index.files[p];
+      for (const p of Object.keys(this.index.files)) if (!present.has(p)) {
+        delete this.index.files[p];
+        changed = true;
+      }
       const todo = files.filter((f) => {
         const e = this.index.files[f.path];
         return !e || e.quick || e.mtime !== f.stat.mtime;
       });
       this.flat = null;
       if (!todo.length) {
-        await this.saveIndex();
+        if (changed) await this.saveIndex();
         const s2 = this.stats();
         this.setStatus(this.statusLine());
         if (!quiet) new import_obsidian9.Notice("Vault chat: index is up to date.");
         return;
       }
       await this.embed(["ping"]);
+      reached = true;
+      this.retryDelay = 0;
       const n = { note: 0, canvas: 0, pdf: 0, image: 0 };
       for (const f of todo) n[fileKind(f)]++;
       const todoImages = n.image;
       const what = this.countsText({ notes: n.note, canvases: n.canvas, pdfs: n.pdf, images: n.image });
-      if (!quiet || todo.length > 20 || todoImages) notice = new import_obsidian9.Notice(`Vault chat: indexing ${what}\u2026`, 0);
+      if (!quiet || todo.length > 20 || todoImages) notice = this.progressNotice(`Vault chat: indexing ${what}\u2026`);
       const fresh = todo.filter((f) => !this.index.files[f.path]);
       if (this.settings.quickFirst !== false && fresh.length >= 30) {
-        if (notice) notice.setMessage(`Vault chat: quick index of ${fresh.length} names and properties\u2026`);
+        if (notice) notice.set(`Vault chat: quick index of ${fresh.length} names and properties\u2026`);
         await this.quickIndex(fresh, (done, total) => {
           const msg = `Vault chat: names and properties ${done}/${total}`;
           this.setStatus(msg);
-          if (notice) notice.setMessage(msg + "\u2026");
+          if (notice) notice.set(msg + "\u2026");
         });
         await this.saveIndex();
         this.flat = null;
@@ -7876,7 +8119,7 @@ var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian9.Plugin {
         const eta = left == null ? "" : left < 60 ? ", under a minute left" : `, about ${Math.round(left / 60)} min left`;
         const msg = `Vault chat: indexing ${done}/${total} (${Math.floor(frac * 100)}%${eta})`;
         this.setStatus(msg);
-        if (notice) notice.setMessage(msg + "\u2026");
+        if (notice) notice.set(msg + "\u2026");
       });
       await this.saveIndex();
       const s = this.stats();
@@ -7887,19 +8130,77 @@ var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian9.Plugin {
       }
       if (!quiet || todo.length > 20 || todoImages) new import_obsidian9.Notice(`Vault chat: indexed ${what} (${s.chunks} chunks total).`);
     } catch (e) {
+      if (notice) notice.hide();
+      if (e.stopped) {
+        try {
+          await this.saveIndex();
+        } catch (_) {
+        }
+        this.setStatus(this.statusLine());
+        new import_obsidian9.Notice('Vault chat: indexing stopped. What was done is kept; "Update index" continues from there.', 8e3);
+        return;
+      }
+      if (quiet && !reached) {
+        this.retryDelay = Math.min(10, (this.retryDelay || 0.5) * 2);
+        console.warn(`[vault-chat] model server not reachable, retrying in ${this.retryDelay} min:`, e.message);
+        this.setStatus(`Vault chat: model server not reachable (retrying in ${this.retryDelay} min)`);
+        this.statusEl.setAttr("aria-label", e.message);
+        this.retryTimer = window.setTimeout(() => {
+          this.retryTimer = null;
+          this.buildIndex({ quiet: true });
+        }, this.retryDelay * 6e4);
+        return;
+      }
       console.error("[vault-chat] indexing failed", e);
       try {
         await this.saveIndex();
       } catch (_) {
       }
-      if (notice) notice.hide();
       this.setStatus("Vault chat: index error");
       new import_obsidian9.Notice(`Vault chat: indexing failed \u2014 ${e.message}
 Is Ollama running and is "${this.settings.embedModel}" pulled?`, 1e4);
     } finally {
       this.flat = null;
       this.indexing = false;
+      this.stopRequested = false;
     }
+  }
+  /** Ask a running index build or update to stop at the next step (what's done is kept). */
+  stopIndexing() {
+    if (!this.indexing) {
+      new import_obsidian9.Notice("Vault chat: not indexing right now.");
+      return;
+    }
+    this.stopRequested = true;
+    this.setStatus("Vault chat: stopping indexing\u2026");
+  }
+  /** Throws when stopIndexing() was called. */
+  checkStop() {
+    if (this.stopRequested) throw Object.assign(new Error("Indexing stopped."), { stopped: true });
+  }
+  /** A notice that stays while indexing runs, with its progress and a Stop button. */
+  progressNotice(text) {
+    if (typeof document === "undefined") {
+      const n2 = new import_obsidian9.Notice(text, 0);
+      return { set: /* @__PURE__ */ __name((t) => n2.setMessage(t), "set"), hide: /* @__PURE__ */ __name(() => n2.hide(), "hide") };
+    }
+    const frag = document.createDocumentFragment();
+    const msg = document.createElement("div");
+    msg.textContent = text;
+    const btn = document.createElement("button");
+    btn.textContent = "Stop";
+    btn.className = "vco-notice-stop";
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.stopIndexing();
+      btn.disabled = true;
+      btn.textContent = "Stopping\u2026";
+    });
+    frag.append(msg, btn);
+    const n = new import_obsidian9.Notice(frag, 0);
+    return { set: /* @__PURE__ */ __name((t) => {
+      msg.textContent = t;
+    }, "set"), hide: /* @__PURE__ */ __name(() => n.hide(), "hide") };
   }
   /* ---------------------------- web search ---------------------------- */
   /**
@@ -8064,6 +8365,14 @@ Is Ollama running and is "${this.settings.embedModel}" pulled?`, 1e4);
     let failed = null;
     const worker = /* @__PURE__ */ __name(async () => {
       while (!failed && next < batches.length) {
+        if (this.stopRequested) {
+          try {
+            this.checkStop();
+          } catch (e) {
+            failed = failed || e;
+          }
+          return;
+        }
         const batch = batches[next++];
         let vecs;
         try {
@@ -8111,7 +8420,7 @@ Is Ollama running and is "${this.settings.embedModel}" pulled?`, 1e4);
         this.index.files[x.file.path] = { mtime: x.file.stat.mtime, kind: x.kind, quick: true, chunks: [Object.assign({ vec: vecs[i] }, x.chunk)] };
       });
       done += batch.length;
-      this.flat = null;
+      this.touchFlat();
       onProgress(done, items.length);
     });
   }
@@ -8151,7 +8460,7 @@ Is Ollama running and is "${this.settings.embedModel}" pulled?`, 1e4);
       };
       done++;
       doneW += (job.w || 0) - (job.credited || 0);
-      this.flat = null;
+      this.touchFlat();
     }, "store");
     const textFiles = files.filter((f) => fileKind(f) !== "image");
     const imageFiles = files.filter((f) => fileKind(f) === "image");
@@ -8159,6 +8468,7 @@ Is Ollama running and is "${this.settings.embedModel}" pulled?`, 1e4);
     let reused = 0;
     let embedded = 0;
     for (let at = 0; at < textFiles.length; ) {
+      this.checkStop();
       const jobs = [];
       const queue = [];
       while (at < textFiles.length && queue.length < WINDOW) {
@@ -8240,6 +8550,10 @@ Is Ollama running and is "${this.settings.embedModel}" pulled?`, 1e4);
     let sinceImageSave = 0;
     for (const file of imageFiles) {
       if (!this.imagesEnabled()) break;
+      if (this.stopRequested) {
+        await flush();
+        this.checkStop();
+      }
       let desc;
       try {
         desc = await this.getImageDescription(file);
@@ -8327,18 +8641,24 @@ ${desc}`;
     this.pendingPaths.clear();
     const files = paths.map((p) => this.app.vault.getAbstractFileByPath(p)).filter((f) => this.isIndexable(f));
     this.indexing = true;
+    this.stopRequested = false;
     try {
       if (files.length) await this.indexFiles(files, () => {
       });
       this.saveIndexSoon();
-      const s = this.stats();
       this.setStatus(this.statusLine());
     } catch (e) {
+      this.saveIndexSoon();
+      if (e.stopped) {
+        this.setStatus(this.statusLine());
+        return;
+      }
       console.warn("[vault-chat] background update failed", e);
       this.setStatus("Vault chat: update failed (Ollama?)");
     } finally {
       this.flat = null;
       this.indexing = false;
+      this.stopRequested = false;
     }
   }
   /* ------------------------------ search ----------------------------- */
@@ -8346,8 +8666,18 @@ ${desc}`;
    * The searchable view of the index, rebuilt after the index changes: one entry per chunk, the
    * vectors in the same order, and a keyword index built the first time it's needed.
    */
+  /**
+   * The index changed, but a slightly old search view is fine for a few seconds: while indexing
+   * stores file after file, searches would otherwise rebuild it each time.
+   */
+  touchFlat() {
+    if (this.flat) this.flatStale = true;
+  }
   getFlat() {
+    if (this.flat && this.flatStale && !(this.indexing && Date.now() - (this.flatBuilt || 0) < 5e3)) this.flat = null;
     if (!this.flat) {
+      this.flatStale = false;
+      this.flatBuilt = Date.now();
       const flat = [];
       for (const [path, f] of Object.entries(this.index.files)) {
         const hint = f.quick ? "\n(Only the name and properties are indexed so far. Use read_note for the contents.)" : "";
@@ -8395,6 +8725,8 @@ ${chunk.text === NAME_ONLY ? "" : chunk.text}`;
   buildKeywordIndexInBackground() {
     if (this.kwBuild || this.settings.keywordSearch === false) return this.kwBuild;
     this.kwBuild = (async () => {
+      await Promise.resolve();
+      this.refreshIdleStatus();
       const started = Date.now();
       if (!this.kw) this.kw = new Bm25Index();
       for (; ; ) {
@@ -8411,6 +8743,7 @@ ${chunk.text === NAME_ONLY ? "" : chunk.text}`;
       console.log(`[vault-chat] keyword index ready: ${this.kw.n} chunks in ${((Date.now() - started) / 1e3).toFixed(1)} s`);
     })().catch((e) => console.warn("[vault-chat] keyword index failed", e)).finally(() => {
       this.kwBuild = null;
+      this.refreshIdleStatus();
     });
     return this.kwBuild;
   }
@@ -8452,7 +8785,12 @@ ${chunk.text === NAME_ONLY ? "" : chunk.text}`;
    * The result has a `.meta` with the semantic score statistics and each file's best score, used
    * to judge whether the open window is related.
    */
-  async search(query, k, { relevance = "off", perNote = 0, filters = null } = {}) {
+  /**
+   * @param {string} query
+   * @param {number} k
+   * @param {{ relevance?: string, perNote?: number, filters?: any, onStatus?: (text: string) => void }} [opts]
+   */
+  async search(query, k, { relevance = "off", perNote = 0, filters = null, onStatus } = {}) {
     const flat = this.getFlat();
     const empty = Object.assign([], { meta: { n: 0, bestByPath: /* @__PURE__ */ new Map(), z: /* @__PURE__ */ __name(() => 0, "z"), best: 0 } });
     if (!flat.length) return empty;
@@ -8460,7 +8798,7 @@ ${chunk.text === NAME_ONLY ? "" : chunk.text}`;
     const mask = this.filterMask(flat, filters);
     if (mask && !mask.some((x) => x)) return empty;
     const { query: qp } = embedPrefixes(s.embedModel);
-    const [qv] = await this.embed([qp + query]);
+    const qv = await this.embedQuery(qp + query);
     const vec = scoreVectors(qv, this.flatVecs, mask);
     const kwWeight = s.keywordSearch === false ? 0 : Math.max(0, Math.min(2, Number(s.keywordWeight ?? 1)));
     const kwIndex = kwWeight > 0 ? await this.keywordIndex() : null;
@@ -8475,7 +8813,7 @@ ${chunk.text === NAME_ONLY ? "" : chunk.text}`;
       limit: pool,
       pathOf: /* @__PURE__ */ __name((i) => flat[i].path, "pathOf"),
       linkGraph: this.app.metadataCache.resolvedLinks,
-      linkBoost: Math.max(0, Number(s.linkBoost ?? 0.5))
+      linkBoost: Math.max(0, Number(s.linkBoost ?? 0))
     });
     let list = ids;
     if (perNote > 0) {
@@ -8486,7 +8824,10 @@ ${chunk.text === NAME_ONLY ? "" : chunk.text}`;
         return c <= perNote;
       });
     }
-    if (rerankOn && list.length > 1) list = await this.rerank(query, list.map((i) => flat[i]), list);
+    if (rerankOn && list.length > 1) {
+      if (onStatus) onStatus("Reranking the matches\u2026");
+      list = await this.rerank(query, list.map((i) => flat[i]), list);
+    }
     const bestByPath = /* @__PURE__ */ new Map();
     flat.forEach((c, i) => {
       const v = vec[i];

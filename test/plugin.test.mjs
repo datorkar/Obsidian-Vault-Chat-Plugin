@@ -16,7 +16,7 @@ async function makePlugin(app) {
   const p = new VaultChatPlugin(app, { id: 'vault-chat-ollama', dir: '.obsidian/plugins/vault-chat-ollama' });
   await p.loadSettings();
   p.settings.embedModel = 'test-embed';
-  p.statusEl = { setText() {} };
+  p.statusEl = { setText() {}, setAttr() {} };
   p.embed = async (texts) => texts.map((t) => hashEmbed(t));
   p.index = { version: 2, embedModel: 'test-embed', files: {}, imageDescs: {} };
   return p;
@@ -161,4 +161,113 @@ test('plaintext API keys are moved to secret storage on load', async () => {
   app.secretStorage = { getSecret: () => null, setSecret: () => {} };
   assert.equal(await p.migrateKeys(), 0, 'not read back: key stays in data.json');
   assert.equal(lost.apiKey, 'key-c');
+});
+
+globalThis.window ??= /** @type {any} */ (globalThis);
+
+function configured(p) {
+  Object.assign(p.settings, { setupComplete: true, chatModel: 'ollama::chat', embedModel: 'test-embed', autoIndex: true });
+  p.setStatus = () => {};
+}
+
+test('saves run one at a time, so index.json and index.bin always match', async () => {
+  const app = fakeApp({ files: FILES });
+  const p = await makePlugin(app);
+  fill(p);
+  const writes = [];
+  const { write, writeBinary } = app.vault.adapter;
+  app.vault.adapter.write = async (path, d) => { writes.push('json'); await new Promise((r) => setTimeout(r, 5)); return write(path, d); };
+  app.vault.adapter.writeBinary = async (path, d) => { writes.push('bin'); await new Promise((r) => setTimeout(r, 5)); return writeBinary(path, d); };
+  await Promise.all([p.saveIndex(), p.saveIndex(), p.saveIndex()]);
+  assert.deepEqual(writes, ['bin', 'json', 'bin', 'json', 'bin', 'json']);
+  const q = await makePlugin(app);
+  await q.loadIndex();
+  assert.equal(Object.keys(q.index.files).length, Object.keys(FILES).length);
+});
+
+test('an up-to-date index is not rewritten; a removed file is', async () => {
+  const app = fakeApp({ files: FILES });
+  const p = await makePlugin(app);
+  configured(p);
+  fill(p);
+  let saves = 0;
+  p.saveIndex = async () => { saves++; };
+  await p.buildIndex({ quiet: true });
+  assert.equal(saves, 0);
+  p.index.files['Gone.md'] = { mtime: 1, kind: 'note', chunks: [] };
+  await p.buildIndex({ quiet: true });
+  assert.equal(saves, 1);
+});
+
+test('indexing can be stopped; what was done is kept', async () => {
+  const many = {};
+  for (let i = 0; i < 400; i++) many[`N${i}.md`] = { content: `note number ${i} about topic ${i % 7}`, mtime: 1 };
+  const app = fakeApp({ files: many });
+  const p = await makePlugin(app);
+  configured(p);
+  p.settings.quickFirst = false;
+  p.settings.embedParallel = 1;
+  let calls = 0;
+  p.embed = async (texts) => { if (++calls === 3) p.stopIndexing(); return texts.map((t) => hashEmbed(t)); };
+  await p.buildIndex({ quiet: true });
+  const n = Object.keys(p.index.files).length;
+  assert.ok(n > 0 && n < 400, `stopped part way (${n} of 400)`);
+  assert.equal(p.indexing, false);
+  assert.ok(app.store.has(p.indexPath), 'saved what was done');
+  await p.buildIndex({ quiet: true });
+  assert.equal(Object.keys(p.index.files).length, 400, 'the next run continues');
+});
+
+test('model server down at startup: no pop-up, a retry is scheduled', async () => {
+  const { Notice } = await import('obsidian');
+  const app = fakeApp({ files: FILES });
+  const p = await makePlugin(app);
+  configured(p);
+  p.embed = async () => { throw new Error('connect ECONNREFUSED'); };
+  const before = Notice.shown.length;
+  await p.buildIndex({ quiet: true });
+  assert.equal(Notice.shown.length, before, 'no notice');
+  assert.ok(p.retryTimer, 'retry scheduled');
+  assert.equal(p.retryDelay, 1);
+  window.clearTimeout(p.retryTimer);
+  await p.buildIndex({ quiet: false });
+  assert.equal(Notice.shown.length, before + 1, 'a manual run still says what failed');
+});
+
+test('an embedding request that hangs times out and is retried once', async () => {
+  const app = fakeApp();
+  const p = await makePlugin(app);
+  let tries = 0;
+  p.embedAllowed = () => true;
+  p.resolveRef = () => ({ model: 'm', prov: { embed: (_m, texts) => (++tries === 1 ? new Promise(() => {}) : Promise.resolve(texts.map(() => [3, 4]))) } });
+  const real = VaultChatPlugin.prototype.embed;
+  const orig = globalThis.setTimeout;
+  globalThis.setTimeout = /** @type {any} */ ((fn, ms, ...a) => orig(fn, ms >= 60000 ? 5 : ms, ...a));
+  try {
+    const vecs = await real.call(p, ['x']);
+    assert.equal(tries, 2);
+    assert.deepEqual(Array.from(vecs[0], (x) => Math.round(x * 10) / 10), [0.6, 0.8]);
+  } finally { globalThis.setTimeout = orig; }
+});
+
+test('the same query is embedded once', async () => {
+  const app = fakeApp({ files: FILES });
+  const p = await makePlugin(app);
+  fill(p);
+  let n = 0;
+  p.embed = async (texts) => { n++; return texts.map((t) => hashEmbed(t)); };
+  await p.embedQuery('acme pricing');
+  await p.embedQuery('acme pricing');
+  assert.equal(n, 1);
+});
+
+test('reranking reports progress through onStatus', async () => {
+  const app = fakeApp({ files: FILES });
+  const p = await makePlugin(app);
+  fill(p);
+  p.settings.rerankModel = 'ollama::rr';
+  p.rerank = async (_q, _c, ids) => ids;
+  const seen = [];
+  await p.search('acme', 3, { onStatus: (t) => seen.push(t) });
+  assert.deepEqual(seen, ['Reranking the matches…']);
 });

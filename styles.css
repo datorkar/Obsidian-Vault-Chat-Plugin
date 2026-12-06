@@ -78,6 +78,9 @@ details.vco-thinking > summary:hover { color: var(--text-muted); }
 .vco-thinking-body { margin: 4px 0 2px 3px; padding-left: 10px; border-left: 2px solid var(--background-modifier-border); white-space: pre-wrap; line-height: 1.45; max-height: 240px; overflow-y: auto; }
 .vco-answer > *:first-child { margin-top: 0; }
 .vco-answer > *:last-child { margin-bottom: 0; }
+/* Streamed answers are rendered block by block (one div per paragraph, list, code block…). */
+.vco-answer > .vco-block:first-child > *:first-child { margin-top: 0; }
+.vco-answer > .vco-block:last-child > *:last-child { margin-bottom: 0; }
 .vco-error { color: var(--text-error); }
 
 .vco-sources {
@@ -310,3 +313,6 @@ a.vco-cite { cursor: pointer; text-decoration: none; font-size: 0.85em; vertical
   font-size: var(--font-ui-small);
 }
 .vco-rewrite-bar { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+
+/* Stop button in the indexing notice. */
+.vco-notice-stop { margin-top: 6px; font-size: var(--font-ui-smaller); }

@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Faster
+- Streaming answers render block by block: finished paragraphs are rendered once, only the one being written is redone. Renders run one at a time and always show the newest text, so long answers no longer slow down or show doubled text.
+- Opening Obsidian no longer rewrites the whole index when nothing changed.
+- Saving a large index no longer freezes Obsidian: it's written in small steps, and saves never overlap.
+- Chatting while indexing no longer rebuilds the search data on every question.
+- A question's embedding is reused by conversation recall instead of being computed twice.
+
+### Better
+- **Stop indexing:** command, and a Stop button in the progress notice. What was done is kept.
+- If the model server isn't running when Obsidian starts, the status bar says so and indexing retries later (1, 2, 4, 8, then every 10 minutes) instead of showing an error.
+- Embedding requests time out after 2 minutes (retried once) instead of waiting forever.
+- The status bar shows when keyword search is still warming up in a large vault, and the chat shows "Reranking the matches…" while a reranking model works.
+- Settings left at their default now follow later default changes (only changed values are saved).
+
 ## 1.26.0
 ### Search
 - **Hybrid search:** keyword (BM25) matches are combined with semantic matches, so exact names, tags, acronyms, console variables and identifiers (`BP_DoorActor`, `r.Streaming.PoolSize`) are found. The keyword index updates incrementally and is built in the background, so large vaults don't freeze Obsidian.
