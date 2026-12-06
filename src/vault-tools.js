@@ -315,7 +315,7 @@ export class VaultTools {
     const { u, title, text, html, type } = await this.fetchPage(url);
     const res = { text: html };
     // Leave room for the rest of the conversation.
-    const max = Math.min(40000, Math.max(4000, Math.round((Number(this.plugin.settings.numCtx) || 16384) * 0.25 * 3.5)));
+    const max = Math.min(40000, Math.max(4000, Math.round((Number(this.plugin.settings.numCtx) || 32768) * 0.25 * 3.5)));
     const from = Math.max(0, Math.min(Number(start) || 0, text.length));
     const part = text.slice(from, from + max);
     const more = from + max < text.length ? `\n\n(Cut off at ${from + max} of ${text.length} characters. For more, call read_web_page with start: ${from + max}.)` : '';

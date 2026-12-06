@@ -769,7 +769,7 @@ var DEFAULT_SETTINGS = {
   includeActiveNote: true,
   autoIndex: true,
   temperature: 0.3,
-  numCtx: 16384,
+  numCtx: 32768,
   // room for the tool definitions plus notes; lower it if memory is tight
   keepAliveMinutes: 30,
   // Ollama keeps the model, and the processed instructions + tools, in memory this long
@@ -4120,7 +4120,7 @@ ${desc}`, action };
   async readWebPage({ url, start }) {
     const { u, title, text, html, type } = await this.fetchPage(url);
     const res = { text: html };
-    const max = Math.min(4e4, Math.max(4e3, Math.round((Number(this.plugin.settings.numCtx) || 16384) * 0.25 * 3.5)));
+    const max = Math.min(4e4, Math.max(4e3, Math.round((Number(this.plugin.settings.numCtx) || 32768) * 0.25 * 3.5)));
     const from = Math.max(0, Math.min(Number(start) || 0, text.length));
     const part = text.slice(from, from + max);
     const more = from + max < text.length ? `
@@ -6408,7 +6408,7 @@ You: ${ans}`;
     const done = /* @__PURE__ */ __name((label, kind = "read") => this.renderAction(acts, { kind, label }), "done");
     const webPages = Math.max(1, Math.min(6, Number(p.settings.researchWebPages) || 3));
     const vaultHits = Math.max(1, Math.min(10, Number(p.settings.researchVaultHits) || 4));
-    const srcChars = Math.max(3e3, Math.min(24e3, Math.round((Number(p.settings.numCtx) || 16384) * 0.55 * 3.5)));
+    const srcChars = Math.max(3e3, Math.min(24e3, Math.round((Number(p.settings.numCtx) || 32768) * 0.55 * 3.5)));
     const seenUrls = /* @__PURE__ */ new Set();
     const findings = [];
     for (let i = 0; i < plan.length; i++) {
@@ -7105,7 +7105,7 @@ var _VaultChatSettingTab = class _VaultChatSettingTab extends import_obsidian8.P
     this.renderVisionSection(containerEl);
     containerEl.createEl("h3", { text: "Generation" });
     text("Temperature", "0 = focused, 1 = creative.", "temperature", { number: true });
-    text("Context window (num_ctx)", "Ollama only: tokens the model may use per request. 16384 leaves room for the tools; larger needs more RAM/VRAM.", "numCtx", { number: true });
+    text("Context window (num_ctx)", "Ollama only: tokens the model may use per request. 32768 leaves room for the tools and plenty of notes; lower it if the model loads slowly or runs out of memory.", "numCtx", { number: true });
     text("Keep model loaded (minutes)", "Ollama only. While the model stays loaded, the instructions and tools at the start of the prompt are reused from its cache instead of being processed again for every message. -1 = always.", "keepAliveMinutes", { number: true });
     containerEl.createEl("h3", { text: "Retrieval" });
     new import_obsidian8.Setting(containerEl).setName("Only relevant excerpts").setDesc("Send only excerpts that clearly match the question, instead of always the top matches. The open window (and its images) is only sent when the question is about it. Strict sends the least.").addDropdown((d) => d.addOption("strict", "Strict").addOption("balanced", "Balanced").addOption("off", "Off (always the top matches)").setValue(p.settings.relevance || "balanced").onChange(async (v) => {
@@ -7260,9 +7260,9 @@ var _VaultChatSettingTab = class _VaultChatSettingTab extends import_obsidian8.P
       await p.saveSettings();
       this.display();
     }));
-    const ctx = Number(p.settings.numCtx) || 16384;
+    const ctx = Number(p.settings.numCtx) || 32768;
     const share = Math.round(toolTokens / ctx * 100);
-    const toolList = new import_obsidian8.Setting(containerEl).setName("Tool list").setDesc(`Every function the model can call, with its exact parameters. This list is part of the model's instructions on every message. The ${defsOn.length} enabled tools take about ${toolTokens.toLocaleString()} tokens, ${share}% of the ${ctx.toLocaleString()}-token context window (Ollama).` + (share > 30 ? ` That leaves little room for your notes: raise "Context window" (16384 or more) or turn off tool groups you don't need.` : "")).addButton((b) => b.setButtonText("Show").onClick(() => new ToolListModal(this.app, p).open()));
+    const toolList = new import_obsidian8.Setting(containerEl).setName("Tool list").setDesc(`Every function the model can call, with its exact parameters. This list is part of the model's instructions on every message. The ${defsOn.length} enabled tools take about ${toolTokens.toLocaleString()} tokens, ${share}% of the ${ctx.toLocaleString()}-token context window (Ollama).` + (share > 30 ? ` That leaves little room for your notes: raise "Context window" (32768 or more) or turn off tool groups you don't need.` : "")).addButton((b) => b.setButtonText("Show").onClick(() => new ToolListModal(this.app, p).open()));
     if (share > 30) toolList.descEl.addClass("vco-warn-text");
     containerEl.createEl("h3", { text: "Indexing" });
     const rerun = /* @__PURE__ */ __name(() => {
@@ -7626,6 +7626,11 @@ var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian9.Plugin {
     if (!this.settings.ctxMigrated) {
       if (Number(this.settings.numCtx) === 8192) this.settings.numCtx = 16384;
       this.settings.ctxMigrated = true;
+      await this.saveSettings();
+    }
+    if (!this.settings.ctx32Migrated) {
+      if (Number(this.settings.numCtx) === 16384) this.settings.numCtx = 32768;
+      this.settings.ctx32Migrated = true;
       await this.saveSettings();
     }
     if (!this.settings.memoryMigrated) {

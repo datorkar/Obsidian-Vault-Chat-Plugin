@@ -349,7 +349,7 @@ export class VaultChatSettingTab extends PluginSettingTab {
     this.renderVisionSection(containerEl);
     containerEl.createEl('h3', { text: 'Generation' });
     text('Temperature', '0 = focused, 1 = creative.', 'temperature', { number: true });
-    text('Context window (num_ctx)', 'Ollama only: tokens the model may use per request. 16384 leaves room for the tools; larger needs more RAM/VRAM.', 'numCtx', { number: true });
+    text('Context window (num_ctx)', 'Ollama only: tokens the model may use per request. 32768 leaves room for the tools and plenty of notes; lower it if the model loads slowly or runs out of memory.', 'numCtx', { number: true });
     text('Keep model loaded (minutes)', 'Ollama only. While the model stays loaded, the instructions and tools at the start of the prompt are reused from its cache instead of being processed again for every message. -1 = always.', 'keepAliveMinutes', { number: true });
 
     containerEl.createEl('h3', { text: 'Retrieval' });
@@ -469,12 +469,12 @@ export class VaultChatSettingTab extends PluginSettingTab {
         `Compact list: a short written list and the model replies with JSON (about ${Math.round(textChars / 3.5).toLocaleString()} tokens, works with any model, but some models call tools less reliably this way).`)
       .addDropdown((d) => d.addOption('functions', 'Functions').addOption('text', 'Compact list').setValue(p.settings.toolMode === 'text' ? 'text' : 'functions')
         .onChange(async (v) => { p.settings.toolMode = v; await p.saveSettings(); this.display(); }));
-    const ctx = Number(p.settings.numCtx) || 16384;
+    const ctx = Number(p.settings.numCtx) || 32768;
     const share = Math.round((toolTokens / ctx) * 100);
     const toolList = new Setting(containerEl).setName('Tool list')
       .setDesc(`Every function the model can call, with its exact parameters. This list is part of the model's instructions on every message. ` +
         `The ${defsOn.length} enabled tools take about ${toolTokens.toLocaleString()} tokens, ${share}% of the ${ctx.toLocaleString()}-token context window (Ollama).` +
-        (share > 30 ? ' That leaves little room for your notes: raise "Context window" (16384 or more) or turn off tool groups you don\'t need.' : ''))
+        (share > 30 ? ' That leaves little room for your notes: raise "Context window" (32768 or more) or turn off tool groups you don\'t need.' : ''))
       .addButton((b) => b.setButtonText('Show').onClick(() => new ToolListModal(this.app, p).open()));
     if (share > 30) toolList.descEl.addClass('vco-warn-text');
 

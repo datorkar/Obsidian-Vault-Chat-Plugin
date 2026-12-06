@@ -13,7 +13,7 @@ Chat with your whole Obsidian vault (notes, canvases and PDFs) using local model
    ollama pull qwen3:8b
    ollama pull nomic-embed-text
    ```
-2. Put `main.js`, `manifest.json` and `styles.css` (from the latest release, or this repository) into `<your vault>/.obsidian/plugins/vault-chat-ollama/`. Or install it with the BRAT plugin from this repository.
+2. Download `vault-chat-ollama-<version>.zip` from the [latest release](https://github.com/datorkar/Obsidian-Vault-Chat-Plugin/releases/latest) and extract it into `<your vault>/.obsidian/plugins/`. It holds the `vault-chat-ollama` folder; to update, extract it over the existing one (your settings, index and saved chats are kept). Then turn the plugin on in Settings → Community plugins. Or install it with the BRAT plugin from this repository.
 3. In Obsidian: Settings → Community plugins → turn off Restricted mode if needed → enable **Vault Chat**.
 4. **Required:** open the plugin settings. The Ollama address is filled in for this computer (`http://127.0.0.1:11434`); change it if Ollama runs elsewhere. Under **Models**, choose a **Chat model** and an **Embedding model** from the models it finds.
 5. Indexing starts as soon as both are chosen. Open the chat with the chat bubble in the left ribbon (or "Vault Chat: Open chat").
@@ -240,7 +240,7 @@ Small local models sometimes write a tool call as text, or say "I've added it" w
 - With **Allow edits** off, the model is told it can't edit, and you're warned if it claims it did.
 - If a conversation gets too long for Ollama's **Context window** (`num_ctx`), older messages are left out so the instructions and tools aren't cut off. Long notes read by the model are shortened to fit.
 
-If it still struggles: use a model with good tool support (`qwen3:8b` or larger works well), raise **Context window** to 16384 if you have the memory, lower **Excerpts per question**, or start a **New chat**.
+If it still struggles: use a model with good tool support (`qwen3:8b` or larger works well), raise **Context window** (default 32768) if you have the memory, lower **Excerpts per question**, or start a **New chat**.
 
 ## Commands
 - **Open chat**
@@ -264,7 +264,7 @@ npm test          # unit tests (node:test)
 npm run check     # type check (TypeScript over JSDoc)
 npm run bench     # retrieval benchmark on bench/vault (needs Ollama + nomic-embed-text; --fake without)
 ```
-To release: `npm version 1.27.0` (updates `manifest.json` and `versions.json`), add a `## 1.27.0` section to `CHANGELOG.md`, then push the tag: the release workflow attaches `main.js`, `manifest.json` and `styles.css`.
+To release: `npm version 1.27.0` (updates `manifest.json` and `versions.json`), add a `## 1.27.0` section to `CHANGELOG.md`, then push the tag or run the Release workflow on `main`: it attaches the zip plus `main.js`, `manifest.json` and `styles.css` (BRAT and the community plugin list use the loose files).
 
 ## Tips
 - Exclude folders like `Templates` or archives in settings.

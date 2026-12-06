@@ -271,3 +271,15 @@ test('reranking reports progress through onStatus', async () => {
   await p.search('acme', 3, { onStatus: (t) => seen.push(t) });
   assert.deepEqual(seen, ['Reranking the matches…']);
 });
+
+test('context window: old defaults move to 32k once, other values stay', async () => {
+  for (const [saved, want] of [[8192, 32768], [16384, 32768], [12000, 12000], [undefined, 32768]]) {
+    const p = new VaultChatPlugin(fakeApp(), { id: 'vault-chat-ollama', dir: '.obsidian/plugins/vault-chat-ollama' });
+    p.loadData = async () => (saved === undefined ? null : { numCtx: saved });
+    let stored = null;
+    p.saveData = async (d) => { stored = d; };
+    await p.loadSettings();
+    assert.equal(p.settings.numCtx, want, `saved ${saved}`);
+    assert.equal(stored.ctx32Migrated, true);
+  }
+});

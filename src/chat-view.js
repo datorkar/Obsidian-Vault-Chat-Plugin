@@ -1186,7 +1186,7 @@ export class ChatView extends ItemView {
     const webPages = Math.max(1, Math.min(6, Number(p.settings.researchWebPages) || 3));
     const vaultHits = Math.max(1, Math.min(10, Number(p.settings.researchVaultHits) || 4));
     // What one extraction call may hold: most of the window, minus prompt and answer.
-    const srcChars = Math.max(3000, Math.min(24000, Math.round((Number(p.settings.numCtx) || 16384) * 0.55 * 3.5)));
+    const srcChars = Math.max(3000, Math.min(24000, Math.round((Number(p.settings.numCtx) || 32768) * 0.55 * 3.5)));
     const seenUrls = new Set();
     const findings = [];
     for (let i = 0; i < plan.length; i++) {

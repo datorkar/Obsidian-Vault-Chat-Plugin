@@ -1,7 +1,8 @@
 name: Release
 
-# Push a tag like 1.26.0 (no "v", same as manifest.json's version) to publish a release with the
-# files Obsidian, BRAT and the community plugin list download: main.js, manifest.json, styles.css.
+# Push a tag like 1.26.0 (no "v", same as manifest.json's version) to publish a release with
+# vault-chat-ollama-<version>.zip (the plugin folder, to extract into .obsidian/plugins/) and the
+# loose files Obsidian, BRAT and the community plugin list download: main.js, manifest.json, styles.css.
 # Or run it by hand (Actions → Release → Run workflow) on main: it releases manifest.json's version
 # and creates that tag.
 on:
@@ -39,6 +40,10 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           V: ${{ steps.version.outputs.v }}
         run: |
+          id=$(node -p "require('./manifest.json').id")
+          mkdir -p "dist/${id}"
+          cp main.js manifest.json styles.css "dist/${id}/"
+          (cd dist && zip -r -X "../${id}-${V}.zip" "${id}")
           notes=$(awk -v v="## ${V}" '$0==v{f=1;next} /^## /{f=0} f' CHANGELOG.md)
-          gh release create "${V}" main.js manifest.json styles.css \
+          gh release create "${V}" "${id}-${V}.zip" main.js manifest.json styles.css \
             --target "${GITHUB_SHA}" --title "${V}" --notes "${notes:-See CHANGELOG.md}"

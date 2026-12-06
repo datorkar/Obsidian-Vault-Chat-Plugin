@@ -328,6 +328,13 @@ export class VaultChatPlugin extends Plugin {
       this.settings.ctxMigrated = true;
       await this.saveSettings();
     }
+    // 1.28 raised the default to 32k. Earlier versions saved every setting, so installs still on
+    // the old default of 16384 have it stored: move them up once.
+    if (!this.settings.ctx32Migrated) {
+      if (Number(this.settings.numCtx) === 16384) this.settings.numCtx = 32768;
+      this.settings.ctx32Migrated = true;
+      await this.saveSettings();
+    }
     // Claude API support was removed: don't keep an old key lying around in data.json.
     if (!this.settings.memoryMigrated) {
       // Before conversation memory, 6 full turns was the default; with recall, 3 is enough.

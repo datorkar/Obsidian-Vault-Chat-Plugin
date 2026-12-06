@@ -51,7 +51,7 @@ export const DEFAULT_SETTINGS = {
   includeActiveNote: true,
   autoIndex: true,
   temperature: 0.3,
-  numCtx: 16384, // room for the tool definitions plus notes; lower it if memory is tight
+  numCtx: 32768, // room for the tool definitions plus notes; lower it if memory is tight
   keepAliveMinutes: 30, // Ollama keeps the model, and the processed instructions + tools, in memory this long
   systemPrompt: DEFAULT_SYSTEM_PROMPT,
   allowEdits: false,
