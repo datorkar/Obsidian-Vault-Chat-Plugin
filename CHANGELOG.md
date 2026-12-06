@@ -17,7 +17,7 @@
 - **Selected text:** right-click to ask about, explain, summarize, find related notes, or rewrite (replace, insert below or copy).
 
 ### Security
-- API keys go to Obsidian's secure storage (Obsidian 1.11.4+) instead of `data.json`. Existing keys can be moved with one click.
+- API keys go to Obsidian's secure storage (Obsidian 1.11.4+) instead of `data.json`. Existing keys are moved there automatically on load.
 
 ### Fixes
 - Appending under a heading at the end of a note no longer leaves an extra blank line.

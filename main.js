@@ -7132,6 +7132,7 @@ var SELECTION_ICONS = { ask: "message-square", explain: "lightbulb", summarize: 
 var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian9.Plugin {
   async onload() {
     await this.loadSettings();
+    await this.migrateKeys();
     this.index = { version: INDEX_VERSION, embedModel: this.settings.embedModel, files: {}, imageDescs: {} };
     this.flat = null;
     this.indexing = false;
@@ -7276,6 +7277,32 @@ var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian9.Plugin {
     if (!this.secretStore() || !ep.apiKey) return false;
     await this.setEndpointKey(ep, ep.apiKey);
     return true;
+  }
+  /**
+   * On load: move every key still in data.json into secret storage (when Obsidian has it).
+   * A key is cleared from data.json only once secret storage returns it; failures keep it there.
+   * @returns {Promise<number>} how many keys were moved
+   */
+  async migrateKeys() {
+    const ss = this.secretStore();
+    if (!ss) return 0;
+    let moved = 0;
+    for (const ep of this.settings.openaiEndpoints || []) {
+      const v = String(ep.apiKey || "").trim();
+      if (!v) continue;
+      try {
+        const id = ep.secretId || this.secretIdFor(ep);
+        ss.setSecret(id, v);
+        if (String(ss.getSecret(id) || "") !== v) continue;
+        ep.secretId = id;
+        ep.apiKey = "";
+        moved++;
+      } catch (e) {
+        console.warn("[vault-chat] could not move API key to secure storage", e);
+      }
+    }
+    if (moved) await this.saveSettings();
+    return moved;
   }
   /** Forget an endpoint's stored key (when the endpoint is removed). */
   forgetEndpointKey(ep) {

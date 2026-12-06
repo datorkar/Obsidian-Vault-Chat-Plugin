@@ -141,3 +141,24 @@ test('API keys go to secret storage when Obsidian has it, and can be moved there
   assert.equal(p.endpointKey(ep), '');
   assert.equal(p.secretIdFor({ id: 'My Server!' }), 'vault-chat-my-server-');
 });
+
+test('plaintext API keys are moved to secret storage on load', async () => {
+  const app = fakeApp();
+  const secrets = new Map();
+  const p = await makePlugin(app);
+  const good = { id: 'a', apiKey: 'key-a' };
+  const empty = { id: 'b', apiKey: '' };
+  p.settings.openaiEndpoints = [good, empty];
+  assert.equal(await p.migrateKeys(), 0, 'no secret storage: nothing moved');
+  assert.equal(good.apiKey, 'key-a');
+  app.secretStorage = { getSecret: (id) => secrets.get(id) ?? null, setSecret: (id, v) => secrets.set(id, v) };
+  assert.equal(await p.migrateKeys(), 1);
+  assert.equal(good.apiKey, '');
+  assert.equal(p.endpointKey(good), 'key-a');
+  assert.equal(empty.secretId, undefined);
+  const lost = { id: 'c', apiKey: 'key-c' };
+  p.settings.openaiEndpoints.push(lost);
+  app.secretStorage = { getSecret: () => null, setSecret: () => {} };
+  assert.equal(await p.migrateKeys(), 0, 'not read back: key stays in data.json');
+  assert.equal(lost.apiKey, 'key-c');
+});

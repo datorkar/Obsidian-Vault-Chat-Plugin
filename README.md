@@ -251,7 +251,7 @@ If it still struggles: use a model with good tool support (`qwen3:8b` or larger 
 - **Selection: Ask about selection / Explain / Summarize / Find related notes / Rewrite selection…** — for selected text in a note (also in the right-click menu).
 
 ## API keys
-API keys for other model servers are kept in Obsidian's secure storage (Obsidian 1.11.4 or later): on this device, outside your vault, so they don't travel with vault sync or backups. Enter the key again on each device. A key saved by an older version stays in `data.json` until you press **Move to secure storage** next to it. On older Obsidian versions keys are stored unencrypted in `data.json`.
+API keys for other model servers are kept in Obsidian's secure storage (Obsidian 1.11.4 or later): on this device, outside your vault, so they don't travel with vault sync or backups. Enter the key again on each device. A key saved by an older version is moved there automatically when the plugin loads; if that fails, it stays in `data.json` and **Move to secure storage** appears next to it. On older Obsidian versions keys are stored unencrypted in `data.json`.
 
 ## Development
 The source is in `src/` (ES modules); `main.js` is generated from it.
