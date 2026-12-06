@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.28.0
 
 - The default context window (Ollama) is now 32768 tokens, up from 16384: more room for notes next to the tool definitions. Installs still on 16384 (or the older 8192) move up once; lower it in settings if a model loads slowly or runs out of memory.
 - Releases include `vault-chat-ollama-<version>.zip`: extract it into `.obsidian/plugins/` to install or update (settings, index and saved chats are kept).

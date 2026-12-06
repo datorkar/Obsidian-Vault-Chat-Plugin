@@ -1,6 +1,6 @@
 {
   "name": "vault-chat-ollama",
-  "version": "1.27.0",
+  "version": "1.28.0",
   "private": true,
   "description": "Obsidian plugin: chat with your vault using local LLMs",
   "scripts": {

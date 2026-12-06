@@ -264,7 +264,7 @@ npm test          # unit tests (node:test)
 npm run check     # type check (TypeScript over JSDoc)
 npm run bench     # retrieval benchmark on bench/vault (needs Ollama + nomic-embed-text; --fake without)
 ```
-To release: `npm version 1.27.0` (updates `manifest.json` and `versions.json`), add a `## 1.27.0` section to `CHANGELOG.md`, then push the tag or run the Release workflow on `main`: it attaches the zip plus `main.js`, `manifest.json` and `styles.css` (BRAT and the community plugin list use the loose files).
+To release: `npm version x.y.z` (updates `manifest.json` and `versions.json`), add a `## x.y.z` section to `CHANGELOG.md`, then push the tag or run the Release workflow on `main`: it attaches the zip plus `main.js`, `manifest.json` and `styles.css` (BRAT and the community plugin list use the loose files).
 
 ## Tips
 - Exclude folders like `Templates` or archives in settings.
