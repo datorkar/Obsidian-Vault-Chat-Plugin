@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.29.0
 
 - Ollama cloud models (such as `gpt-oss:120b-cloud`) are recognised as remote: marked 🌐 in the model lists, with the same warnings as other remote servers, and covered by "Allow remote embedding models". They keep their own context size: "Context window" is no longer sent for them, and long chats aren't trimmed to it.
 

@@ -1,7 +1,7 @@
 {
   "id": "vault-chat-ollama",
   "name": "Vault Chat",
-  "version": "1.28.0",
+  "version": "1.29.0",
   "minAppVersion": "1.5.0",
   "description": "Chat with your notes, canvases, bases and PDFs using local models (Ollama or any OpenAI-compatible server), and let the model create and edit notes, folders, canvases and bases with your approval.",
   "author": "datorkar",
