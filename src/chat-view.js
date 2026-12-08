@@ -286,8 +286,10 @@ export class ChatView extends ItemView {
       }
       return;
     }
-    const remote = this.plugin.isCloudRef(this.plugin.settings.chatModel);
-    e.createEl('p', { text: `Ask anything about your notes. Relevant excerpts are retrieved from your vault and sent to ${remote ? `${this.plugin.getProvider(parseRef(this.plugin.settings.chatModel).pid).name} (remote server) 🌐` : 'your local model'}.` });
+    const ref = this.plugin.settings.chatModel;
+    const remote = this.plugin.isCloudRef(ref);
+    const where = this.plugin.isOllamaCloudRef(ref) ? 'Ollama\'s cloud (ollama.com) 🌐' : remote ? `${this.plugin.getProvider(parseRef(ref).pid).name} (remote server) 🌐` : 'your local model';
+    e.createEl('p', { text: `Ask anything about your notes. Relevant excerpts are retrieved from your vault and sent to ${where}.` });
     e.createEl('p', { cls: 'vco-hint', text: 'Enter to send · Shift+Enter for a new line · paste or drop images to include them' });
     if (!this.plugin.stats().files) e.createEl('p', { text: this.plugin.settings.autoIndex ? 'Your vault is being indexed. This happens once; after that, changed notes update by themselves.' : 'Your vault is not indexed yet. Run "Update index" from the command palette, or turn on "Keep index up to date automatically" in settings.', cls: 'vco-warn' });
   }
@@ -826,7 +828,8 @@ export class ChatView extends ItemView {
       const maxFailed = Math.max(1, Number(p.settings.maxFailedCalls) || 3);
       // The status line only says "Thinking" when the model is actually asked to think.
       const waitText = (await p.thinkSetting(p.settings.chatModel)) ? 'Thinking…' : 'Waiting for the model…';
-      const isOllama = parseRef(p.settings.chatModel).pid === 'ollama';
+      // Ollama cloud models have their own (large) context: only local Ollama models are trimmed to num_ctx.
+      const isOllama = parseRef(p.settings.chatModel).pid === 'ollama' && !p.isOllamaCloudRef(p.settings.chatModel);
       const numCtx = Number(p.settings.numCtx) || 8192;
       const wantsEdit = allowEdits && looksLikeEditRequest(question);
       let nudged = false;

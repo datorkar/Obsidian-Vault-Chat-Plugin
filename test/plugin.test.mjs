@@ -283,3 +283,25 @@ test('context window: old defaults move to 32k once, other values stay', async (
     assert.equal(stored.ctx32Migrated, true);
   }
 });
+
+test('Ollama cloud models count as remote', async () => {
+  const { isOllamaCloudModel } = await import('../src/providers.js');
+  assert.ok(isOllamaCloudModel('gpt-oss:120b-cloud'));
+  assert.ok(isOllamaCloudModel('glm-4.6:cloud'));
+  assert.ok(isOllamaCloudModel('some-model', { remote_host: 'https://ollama.com:443' }));
+  assert.ok(!isOllamaCloudModel('qwen3:8b'));
+  assert.ok(!isOllamaCloudModel('cloudy-model:7b'));
+
+  const p = await makePlugin(fakeApp());
+  p.settings.ollamaUrl = 'http://127.0.0.1:11434';
+  assert.equal(p.isCloudRef('qwen3:8b'), false);
+  assert.equal(p.isCloudRef('gpt-oss:120b-cloud'), true);
+  assert.equal(p.isOllamaCloudRef('gpt-oss:120b-cloud'), true);
+  assert.equal(p.modelLabel('gpt-oss:120b-cloud'), 'gpt-oss:120b-cloud 🌐');
+  // Marked by Ollama itself (remote_host), whatever the name.
+  p.availableModels = [{ ref: 'custom', cloud: true }];
+  assert.equal(p.isCloudRef('custom'), true);
+  p.settings.allowCloudEmbeddings = false;
+  assert.equal(p.embedAllowed('custom'), false);
+  assert.equal(p.embedAllowed('nomic-embed-text'), true);
+});

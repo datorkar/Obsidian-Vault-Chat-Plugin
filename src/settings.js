@@ -147,7 +147,7 @@ export class VaultChatSettingTab extends PluginSettingTab {
       else if ((p.providerStatus || {})[pid] && !p.providerStatus[pid].ok) d = `Couldn't reach ${prov.name} to check "${model}". See the provider status above.`;
       else d = `"${model}" is not available from ${prov.name}. Pick another or install it.`;
     } else if (!current && !optional) d = `Required. ${desc}`;
-    else if (current && p.isCloudRef(current)) d = `${desc} 🌐 Remote server: ${key === 'embedModel' ? 'your notes are sent to it when indexing.' : 'the text and images it needs are sent to it.'}`;
+    else if (current && p.isCloudRef(current)) d = `${desc} 🌐 ${p.isOllamaCloudRef(current) ? 'Ollama cloud model (runs on ollama.com)' : 'Remote server'}: ${key === 'embedModel' ? 'your notes are sent to it when indexing.' : 'the text and images it needs are sent to it.'}`;
     setting.setDesc(d);
     if (missing || (!current && !optional)) setting.settingEl.addClass('vco-setting-missing');
     return setting;
@@ -349,7 +349,7 @@ export class VaultChatSettingTab extends PluginSettingTab {
     this.renderVisionSection(containerEl);
     containerEl.createEl('h3', { text: 'Generation' });
     text('Temperature', '0 = focused, 1 = creative.', 'temperature', { number: true });
-    text('Context window (num_ctx)', 'Ollama only: tokens the model may use per request. 32768 leaves room for the tools and plenty of notes; lower it if the model loads slowly or runs out of memory.', 'numCtx', { number: true });
+    text('Context window (num_ctx)', 'Local Ollama models only (cloud models use their own): tokens the model may use per request. 32768 leaves room for the tools and plenty of notes; lower it if the model loads slowly or runs out of memory.', 'numCtx', { number: true });
     text('Keep model loaded (minutes)', 'Ollama only. While the model stays loaded, the instructions and tools at the start of the prompt are reused from its cache instead of being processed again for every message. -1 = always.', 'keepAliveMinutes', { number: true });
 
     containerEl.createEl('h3', { text: 'Retrieval' });

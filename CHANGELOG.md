@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Ollama cloud models (such as `gpt-oss:120b-cloud`) are recognised as remote: marked 🌐 in the model lists, with the same warnings as other remote servers, and covered by "Allow remote embedding models". They keep their own context size: "Context window" is no longer sent for them, and long chats aren't trimmed to it.
+
 ## 1.28.0
 
 - The default context window (Ollama) is now 32768 tokens, up from 16384: more room for notes next to the tool definitions. Installs still on 16384 (or the older 8192) move up once; lower it in settings if a model loads slowly or runs out of memory.

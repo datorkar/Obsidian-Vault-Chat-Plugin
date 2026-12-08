@@ -28,6 +28,18 @@ export function normalizeUrl(url) {
   return u;
 }
 
+/**
+ * An Ollama cloud model (e.g. gpt-oss:120b-cloud, glm-4.6:cloud): listed by the local Ollama but
+ * run on ollama.com, so prompts leave this computer. Newer Ollama marks them with remote_host /
+ * remote_model in /api/tags; the name ending is the fallback.
+ * @param {string} name
+ * @param {any} [tag] the model's /api/tags entry, when known
+ */
+export function isOllamaCloudModel(name, tag) {
+  if (tag && (tag.remote_host || tag.remote_model)) return true;
+  return /(^|[-:])cloud$/i.test(String(name || '').trim());
+}
+
 /** True for this computer, the local network, Tailscale-style ranges and bare host names. */
 export function isLocalUrl(url) {
   let host;
@@ -188,7 +200,7 @@ export class OllamaProvider {
     return Promise.all(models.map(async (m) => {
       let caps = await this.caps(m.name);
       if (!caps) caps = guessCaps(m.name).filter((c) => c !== 'tools'); // older Ollama: guess, don't promise tools
-      return { name: m.name, caps, size: m.size || 0, capsKnown: true };
+      return { name: m.name, caps, size: m.size || 0, capsKnown: true, cloud: isOllamaCloudModel(m.name, m) };
     }));
   }
 
@@ -242,7 +254,10 @@ export class OllamaProvider {
    * @param {ChatOptions} [opts]
    */
   async chat(model, messages, { onToken = () => {}, signal, tools, temperature, stream = true, think, maxTokens } = {}) {
-    const body = { model, messages: this.toWire(messages), stream: true, options: { num_ctx: Number(this.plugin.settings.numCtx) } };
+    const body = { model, messages: this.toWire(messages), stream: true, options: {} };
+    // Cloud models run with their own context size; num_ctx is for models loaded on this computer.
+    const cloud = typeof this.plugin.isOllamaCloudRef === 'function' ? this.plugin.isOllamaCloudRef(makeRef(this.id, model)) : isOllamaCloudModel(model);
+    if (!cloud) body.options.num_ctx = Number(this.plugin.settings.numCtx);
     if (temperature != null) body.options.temperature = Number(temperature);
     if (maxTokens) body.options.num_predict = maxTokens;
     if (tools && tools.length) body.tools = tools;

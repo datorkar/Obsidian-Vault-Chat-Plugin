@@ -7,7 +7,7 @@ import { NAME_ONLY, b64ToF32, bytesToB64, chunkMarkdown, embedPrefixes, embedTex
 import { Bm25Index, decodeVectors, encodeVectors, fuseRankings, matchesFilters, normalizeFilters, scoreVectors } from './search.js';
 import { OllamaSetupModal } from './installer.js';
 import { RewriteModal, ToolListModal, ToolLogModal } from './modals.js';
-import { OllamaProvider, OpenAIProvider, guessCaps, makeRef, parseRef } from './providers.js';
+import { OllamaProvider, OpenAIProvider, guessCaps, isOllamaCloudModel, makeRef, parseRef } from './providers.js';
 import { VaultChatSettingTab } from './settings.js';
 import { ChatStore, chatToMarkdown } from './chats.js';
 import { SEARX_LIST_URL, WEB_UA, browserHeaders, parseSearxHtml, rankSearxInstances, withTimeout } from './web.js';
@@ -226,16 +226,27 @@ export class VaultChatPlugin extends Plugin {
     return { prov, model };
   }
 
+  /** True when prompts for this model leave the computer: a remote server, or an Ollama cloud model. */
   isCloudRef(ref) {
+    if (!ref) return false;
+    const { pid, model } = parseRef(ref);
+    const prov = this.getProvider(pid);
+    if (!prov) return false;
+    if (prov.cloud) return true;
+    const known = (this.availableModels || []).find((m) => m.ref === ref);
+    return !!(known && known.cloud) || (prov instanceof OllamaProvider && isOllamaCloudModel(model));
+  }
+
+  /** An Ollama cloud model on a local Ollama (runs on ollama.com). */
+  isOllamaCloudRef(ref) {
+    if (!ref) return false;
     const prov = this.getProvider(parseRef(ref).pid);
-    return !!(prov && prov.cloud);
+    return prov instanceof OllamaProvider && !prov.cloud && this.isCloudRef(ref);
   }
 
   modelLabel(ref) {
     if (!ref) return '';
-    const { pid, model } = parseRef(ref);
-    const prov = this.getProvider(pid);
-    return `${model}${prov && prov.cloud ? ' 🌐' : ''}`;
+    return `${parseRef(ref).model}${this.isCloudRef(ref) ? ' 🌐' : ''}`;
   }
 
   /**
@@ -251,7 +262,7 @@ export class VaultChatPlugin extends Plugin {
       try {
         const list = await prov.listModels();
         for (const m of list) {
-          all.push({ ref: makeRef(prov.id, m.name), pid: prov.id, provider: prov.name, name: m.name, label: m.label || m.name, caps: m.caps || [], size: m.size || 0, cloud: !!prov.cloud });
+          all.push({ ref: makeRef(prov.id, m.name), pid: prov.id, provider: prov.name, name: m.name, label: m.label || m.name, caps: m.caps || [], size: m.size || 0, cloud: !!(prov.cloud || m.cloud) });
         }
         status[prov.id] = { ok: true, count: list.length, warning: /** @type {any} */ (list).partialError || null };
       } catch (e) {

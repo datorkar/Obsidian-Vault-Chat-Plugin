@@ -33,7 +33,7 @@ Each step shows its progress, Cancel works at any point, and an error says what 
 Under **Other model servers → Add a server** you can add any server with an OpenAI-compatible API, alongside or instead of Ollama. There are presets for LM Studio, llama.cpp, OpenVINO Model Server, vLLM and Jan, or you can enter any URL.
 - **API key:** optional. It's only sent if you fill it in, for servers that ask for one. Keys are stored unencrypted in `.obsidian/plugins/vault-chat-ollama/data.json`.
 - **Mixing servers:** chat, embeddings and vision can each use a different server. For example, LM Studio for chat and Ollama for embeddings.
-- **Remote servers:** a server outside your own network is marked 🌐, and what the model needs is sent to it over the internet. Embedding models on such servers are hidden unless you turn on **Allow remote embedding models**, because indexing would send your whole vault there.
+- **Remote servers:** a server outside your own network is marked 🌐, and what the model needs is sent to it over the internet. Embedding models on such servers are hidden unless you turn on **Allow remote embedding models**, because indexing would send your whole vault there. Ollama cloud models (such as `gpt-oss:120b-cloud`, after `ollama signin` and `ollama pull`) show up in the lists with your local models; they run on ollama.com, so they're marked 🌐 too, and use their own context size.
 
 ## Faster local models on Intel graphics
 - Start Ollama with `OLLAMA_VULKAN=1` (Ollama 0.12.11 or newer) to use Vulkan on Intel or AMD graphics. It's still experimental.

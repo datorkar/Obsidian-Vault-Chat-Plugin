@@ -1274,6 +1274,11 @@ function normalizeUrl(url) {
   return u;
 }
 __name(normalizeUrl, "normalizeUrl");
+function isOllamaCloudModel(name, tag) {
+  if (tag && (tag.remote_host || tag.remote_model)) return true;
+  return /(^|[-:])cloud$/i.test(String(name || "").trim());
+}
+__name(isOllamaCloudModel, "isOllamaCloudModel");
 function isLocalUrl(url) {
   let host;
   try {
@@ -1441,7 +1446,7 @@ var _OllamaProvider = class _OllamaProvider {
     return Promise.all(models.map(async (m) => {
       let caps = await this.caps(m.name);
       if (!caps) caps = guessCaps(m.name).filter((c) => c !== "tools");
-      return { name: m.name, caps, size: m.size || 0, capsKnown: true };
+      return { name: m.name, caps, size: m.size || 0, capsKnown: true, cloud: isOllamaCloudModel(m.name, m) };
     }));
   }
   async caps(model) {
@@ -1499,7 +1504,9 @@ var _OllamaProvider = class _OllamaProvider {
    */
   async chat(model, messages, { onToken = /* @__PURE__ */ __name(() => {
   }, "onToken"), signal, tools, temperature, stream = true, think, maxTokens } = {}) {
-    const body = { model, messages: this.toWire(messages), stream: true, options: { num_ctx: Number(this.plugin.settings.numCtx) } };
+    const body = { model, messages: this.toWire(messages), stream: true, options: {} };
+    const cloud = typeof this.plugin.isOllamaCloudRef === "function" ? this.plugin.isOllamaCloudRef(makeRef(this.id, model)) : isOllamaCloudModel(model);
+    if (!cloud) body.options.num_ctx = Number(this.plugin.settings.numCtx);
     if (temperature != null) body.options.temperature = Number(temperature);
     if (maxTokens) body.options.num_predict = maxTokens;
     if (tools && tools.length) body.tools = tools;
@@ -5429,8 +5436,10 @@ var _ChatView = class _ChatView extends import_obsidian7.ItemView {
       }
       return;
     }
-    const remote = this.plugin.isCloudRef(this.plugin.settings.chatModel);
-    e.createEl("p", { text: `Ask anything about your notes. Relevant excerpts are retrieved from your vault and sent to ${remote ? `${this.plugin.getProvider(parseRef(this.plugin.settings.chatModel).pid).name} (remote server) \u{1F310}` : "your local model"}.` });
+    const ref = this.plugin.settings.chatModel;
+    const remote = this.plugin.isCloudRef(ref);
+    const where = this.plugin.isOllamaCloudRef(ref) ? "Ollama's cloud (ollama.com) \u{1F310}" : remote ? `${this.plugin.getProvider(parseRef(ref).pid).name} (remote server) \u{1F310}` : "your local model";
+    e.createEl("p", { text: `Ask anything about your notes. Relevant excerpts are retrieved from your vault and sent to ${where}.` });
     e.createEl("p", { cls: "vco-hint", text: "Enter to send \xB7 Shift+Enter for a new line \xB7 paste or drop images to include them" });
     if (!this.plugin.stats().files) e.createEl("p", { text: this.plugin.settings.autoIndex ? "Your vault is being indexed. This happens once; after that, changed notes update by themselves." : 'Your vault is not indexed yet. Run "Update index" from the command palette, or turn on "Keep index up to date automatically" in settings.', cls: "vco-warn" });
   }
@@ -6009,7 +6018,7 @@ ${imageContext})`;
 (I shared ${directImages.length} image(s): ${directImages.map((i) => i.name).join(", ")})`;
       const maxFailed = Math.max(1, Number(p.settings.maxFailedCalls) || 3);
       const waitText = await p.thinkSetting(p.settings.chatModel) ? "Thinking\u2026" : "Waiting for the model\u2026";
-      const isOllama = parseRef(p.settings.chatModel).pid === "ollama";
+      const isOllama = parseRef(p.settings.chatModel).pid === "ollama" && !p.isOllamaCloudRef(p.settings.chatModel);
       const numCtx = Number(p.settings.numCtx) || 8192;
       const wantsEdit = allowEdits && looksLikeEditRequest(question);
       let nudged = false;
@@ -6904,7 +6913,7 @@ var _VaultChatSettingTab = class _VaultChatSettingTab extends import_obsidian8.P
       else if ((p.providerStatus || {})[pid] && !p.providerStatus[pid].ok) d = `Couldn't reach ${prov.name} to check "${model}". See the provider status above.`;
       else d = `"${model}" is not available from ${prov.name}. Pick another or install it.`;
     } else if (!current && !optional) d = `Required. ${desc}`;
-    else if (current && p.isCloudRef(current)) d = `${desc} \u{1F310} Remote server: ${key === "embedModel" ? "your notes are sent to it when indexing." : "the text and images it needs are sent to it."}`;
+    else if (current && p.isCloudRef(current)) d = `${desc} \u{1F310} ${p.isOllamaCloudRef(current) ? "Ollama cloud model (runs on ollama.com)" : "Remote server"}: ${key === "embedModel" ? "your notes are sent to it when indexing." : "the text and images it needs are sent to it."}`;
     setting.setDesc(d);
     if (missing || !current && !optional) setting.settingEl.addClass("vco-setting-missing");
     return setting;
@@ -7105,7 +7114,7 @@ var _VaultChatSettingTab = class _VaultChatSettingTab extends import_obsidian8.P
     this.renderVisionSection(containerEl);
     containerEl.createEl("h3", { text: "Generation" });
     text("Temperature", "0 = focused, 1 = creative.", "temperature", { number: true });
-    text("Context window (num_ctx)", "Ollama only: tokens the model may use per request. 32768 leaves room for the tools and plenty of notes; lower it if the model loads slowly or runs out of memory.", "numCtx", { number: true });
+    text("Context window (num_ctx)", "Local Ollama models only (cloud models use their own): tokens the model may use per request. 32768 leaves room for the tools and plenty of notes; lower it if the model loads slowly or runs out of memory.", "numCtx", { number: true });
     text("Keep model loaded (minutes)", "Ollama only. While the model stays loaded, the instructions and tools at the start of the prompt are reused from its cache instead of being processed again for every message. -1 = always.", "keepAliveMinutes", { number: true });
     containerEl.createEl("h3", { text: "Retrieval" });
     new import_obsidian8.Setting(containerEl).setName("Only relevant excerpts").setDesc("Send only excerpts that clearly match the question, instead of always the top matches. The open window (and its images) is only sent when the question is about it. Strict sends the least.").addDropdown((d) => d.addOption("strict", "Strict").addOption("balanced", "Balanced").addOption("off", "Off (always the top matches)").setValue(p.settings.relevance || "balanced").onChange(async (v) => {
@@ -7514,15 +7523,25 @@ var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian9.Plugin {
     if (!prov.usable) throw new Error(`${prov.name} has no URL set, so the ${role} model "${model}" can't be used.`);
     return { prov, model };
   }
+  /** True when prompts for this model leave the computer: a remote server, or an Ollama cloud model. */
   isCloudRef(ref) {
+    if (!ref) return false;
+    const { pid, model } = parseRef(ref);
+    const prov = this.getProvider(pid);
+    if (!prov) return false;
+    if (prov.cloud) return true;
+    const known = (this.availableModels || []).find((m) => m.ref === ref);
+    return !!(known && known.cloud) || prov instanceof OllamaProvider && isOllamaCloudModel(model);
+  }
+  /** An Ollama cloud model on a local Ollama (runs on ollama.com). */
+  isOllamaCloudRef(ref) {
+    if (!ref) return false;
     const prov = this.getProvider(parseRef(ref).pid);
-    return !!(prov && prov.cloud);
+    return prov instanceof OllamaProvider && !prov.cloud && this.isCloudRef(ref);
   }
   modelLabel(ref) {
     if (!ref) return "";
-    const { pid, model } = parseRef(ref);
-    const prov = this.getProvider(pid);
-    return `${model}${prov && prov.cloud ? " \u{1F310}" : ""}`;
+    return `${parseRef(ref).model}${this.isCloudRef(ref) ? " \u{1F310}" : ""}`;
   }
   /**
    * Load models from every usable provider. Result: this.availableModels = [{ ref, pid, provider,
@@ -7540,7 +7559,7 @@ var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian9.Plugin {
       try {
         const list = await prov.listModels();
         for (const m of list) {
-          all.push({ ref: makeRef(prov.id, m.name), pid: prov.id, provider: prov.name, name: m.name, label: m.label || m.name, caps: m.caps || [], size: m.size || 0, cloud: !!prov.cloud });
+          all.push({ ref: makeRef(prov.id, m.name), pid: prov.id, provider: prov.name, name: m.name, label: m.label || m.name, caps: m.caps || [], size: m.size || 0, cloud: !!(prov.cloud || m.cloud) });
         }
         status[prov.id] = { ok: true, count: list.length, warning: (
           /** @type {any} */
