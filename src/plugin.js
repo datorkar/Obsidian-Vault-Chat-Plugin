@@ -10,6 +10,7 @@ import { RewriteModal, ToolListModal, ToolLogModal } from './modals.js';
 import { OllamaProvider, OpenAIProvider, guessCaps, isOllamaCloudModel, makeRef, parseRef } from './providers.js';
 import { VaultChatSettingTab } from './settings.js';
 import { ChatStore, chatToMarkdown } from './chats.js';
+import { KnownUrls, safeAnswerMarkdown } from './web-safety.js';
 import { SEARX_LIST_URL, WEB_UA, browserHeaders, parseSearxHtml, rankSearxInstances, withTimeout } from './web.js';
 
 /* ------------------------------ plugin ----------------------------- */
@@ -88,7 +89,10 @@ export class VaultChatPlugin extends Plugin {
     if (!this.app.vault.getAbstractFileByPath(folder)) await this.app.vault.createFolder(folder).catch(() => {});
     let path = normalizePath(`${folder}/${name}.md`);
     for (let i = 2; this.app.vault.getAbstractFileByPath(path); i++) path = normalizePath(`${folder}/${name} ${i}.md`);
-    return this.app.vault.create(path, chatToMarkdown(chat));
+    const known = new KnownUrls();
+    known.addTranscript(chat.transcript);
+    const transcript = (chat.transcript || []).map((m) => (m.role === 'assistant' ? Object.assign({}, m, { text: safeAnswerMarkdown(m.text, (u) => known.has(u)) }) : m));
+    return this.app.vault.create(path, chatToMarkdown(Object.assign({}, chat, { transcript })));
   }
 
   /* ------------------------------ setup ------------------------------ */
@@ -787,6 +791,14 @@ export class VaultChatPlugin extends Plugin {
       if (this.index.embedModel !== this.settings.embedModel) {
         changed = true;
         full = true; // vectors from a different model are not comparable
+      }
+      if (full) {
+        // Check the model answers before the current index is thrown away.
+        await this.embed(['ping']);
+        reached = true;
+        this.checkStop();
+      }
+      if (this.index.embedModel !== this.settings.embedModel) {
         // Image descriptions don't depend on the embedding model, so keep them.
         this.index = { version: INDEX_VERSION, embedModel: this.settings.embedModel, files: {}, imageDescs: this.index.imageDescs || {} };
       }
@@ -817,7 +829,7 @@ export class VaultChatPlugin extends Plugin {
       }
 
       // Check Ollama is reachable before a long run.
-      await this.embed(['ping']);
+      if (!reached) await this.embed(['ping']);
       reached = true;
       this.retryDelay = 0;
 
@@ -875,7 +887,7 @@ export class VaultChatPlugin extends Plugin {
       }
       console.error('[vault-chat] indexing failed', e);
       // Keep what was indexed before the failure; the next run continues from there.
-      try { await this.saveIndex(); } catch (_) { /* ignore */ }
+      if (reached) try { await this.saveIndex(); } catch (_) { /* ignore */ }
       this.setStatus('Vault chat: index error');
       new Notice(`Vault chat: indexing failed — ${e.message}\nIs Ollama running and is "${this.settings.embedModel}" pulled?`, 10000);
     } finally {
@@ -1121,6 +1133,8 @@ export class VaultChatPlugin extends Plugin {
       return saving;
     };
     const store = (job) => {
+      // Deleted (or excluded) while its chunks were being embedded.
+      if (!this.app.vault.getAbstractFileByPath(job.file.path)) { done++; doneW += (job.w || 0) - (job.credited || 0); return; }
       this.index.files[job.file.path] = {
         mtime: job.file.stat.mtime, kind: job.kind, noText: job.noText || undefined,
         chunks: job.chunks.map((c, i) => ({ heading: c.heading, text: c.text, vec: job.vecs[i] })),
@@ -1258,15 +1272,17 @@ export class VaultChatPlugin extends Plugin {
     this.registerEvent(this.app.vault.on('delete', (f) => {
       const descs = this.index.imageDescs || {};
       if (descs[f.path]) delete descs[f.path];
-      if (this.index.files[f.path]) { delete this.index.files[f.path]; this.flat = null; queue(null); }
+      if (this.index.files[f.path]) { delete this.index.files[f.path]; this.flat = null; this.saveIndexSoon(); queue(null); }
     }));
     this.registerEvent(this.app.vault.on('rename', (f, oldPath) => {
       const descs = this.index.imageDescs || {};
       if (descs[oldPath]) { descs[f.path] = descs[oldPath]; delete descs[oldPath]; }
       if (this.index.files[oldPath]) {
-        this.index.files[f.path] = this.index.files[oldPath];
+        // Moved into an excluded folder: it leaves the index.
+        if (this.isIndexable(f)) this.index.files[f.path] = this.index.files[oldPath];
         delete this.index.files[oldPath];
         this.flat = null;
+        this.saveIndexSoon();
       }
       if (this.isIndexable(f)) queue(f.path);
     }));
@@ -1285,13 +1301,19 @@ export class VaultChatPlugin extends Plugin {
     this.stopRequested = false;
     try {
       if (files.length) await this.indexFiles(files, () => {});
+      this.pendingRetry = 0;
       this.saveIndexSoon();
       this.setStatus(this.statusLine());
     } catch (e) {
       this.saveIndexSoon();
+      // Not forgotten: these files are tried again with the next change, or after a while.
+      for (const f of files) this.pendingPaths.add(f.path);
       if (e.stopped) { this.setStatus(this.statusLine()); return; }
       console.warn('[vault-chat] background update failed', e);
-      this.setStatus('Vault chat: update failed (Ollama?)');
+      this.pendingRetry = Math.min(10, (this.pendingRetry || 0.5) * 2); // 1, 2, 4, 8, 10 minutes
+      this.setStatus(`Vault chat: update failed, model server not reachable? (retrying in ${this.pendingRetry} min)`);
+      if (this.pendingTimer) window.clearTimeout(this.pendingTimer); // an edit meanwhile
+      this.pendingTimer = window.setTimeout(() => this.processPending(), this.pendingRetry * 60000);
     } finally {
       this.flat = null;
       this.indexing = false;
@@ -1320,6 +1342,7 @@ export class VaultChatPlugin extends Plugin {
       this.flatBuilt = Date.now();
       const flat = [];
       for (const [path, f] of Object.entries(this.index.files)) {
+        if (this.isExcluded(path)) continue; // excluded since it was indexed
         // Files from the quick first pass: say that the contents aren't indexed yet.
         const hint = f.quick ? '\n(Only the name and properties are indexed so far. Use read_note for the contents.)' : '';
         f.chunks.forEach((c, idx) => flat.push({ path, idx, kind: f.kind || 'note', heading: c.heading, text: (c.text === NAME_ONLY ? '' : c.text) + hint, vec: c.vec, chunk: c }));
@@ -1428,17 +1451,22 @@ export class VaultChatPlugin extends Plugin {
    * @param {{ relevance?: string, perNote?: number, filters?: any, onStatus?: (text: string) => void }} [opts]
    */
   async search(query, k, { relevance = 'off', perNote = 0, filters = null, onStatus } = {}) {
-    const flat = this.getFlat();
     const empty = Object.assign([], { meta: { n: 0, bestByPath: new Map(), z: () => 0, best: 0 } });
-    if (!flat.length) return empty;
     const s = this.settings;
-    const mask = this.filterMask(flat, filters);
-    if (mask && !mask.some((x) => x)) return empty;
+    // Vectors of another embedding model can't be compared with this query.
+    if (!this.getFlat().length || this.index.embedModel !== s.embedModel) return empty;
+    if (filters) { const m = this.filterMask(this.getFlat(), filters); if (m && !m.some((x) => x)) return empty; }
     const { query: qp } = embedPrefixes(s.embedModel);
     const qv = await this.embedQuery(qp + query);
-    const vec = scoreVectors(qv, this.flatVecs, mask);
     const kwWeight = s.keywordSearch === false ? 0 : Math.max(0, Math.min(2, Number(s.keywordWeight ?? 1)));
-    const kwIndex = kwWeight > 0 ? await this.keywordIndex() : null;
+    let kwIndex = kwWeight > 0 ? await this.keywordIndex() : null;
+    // The index may have changed while waiting for the embedding: take the chunks only now, and
+    // score everything against this one list without waiting in between.
+    const flat = this.getFlat();
+    if (kwIndex && this.kwFor !== flat) kwIndex = null;
+    if (!flat.length) return empty;
+    const mask = this.filterMask(flat, filters);
+    const vec = scoreVectors(qv, this.flatVecs, mask);
     const kw = kwIndex ? kwIndex.score(query, mask) : null;
     const rerankOn = !!s.rerankModel;
     const pool = Math.max(k * (perNote > 0 ? 4 : 2), rerankOn ? Number(s.rerankCandidates) || 30 : 0, 20);

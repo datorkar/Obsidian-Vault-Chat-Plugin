@@ -1,5 +1,6 @@
 import { Notice, PluginSettingTab, Setting } from 'obsidian';
 import { canvasId } from './canvas.js';
+import { parseNumber } from './helpers.js';
 import { DEFAULT_SETTINGS, DEFAULT_SYSTEM_PROMPT, VIEW_TYPE } from './constants.js';
 import { OllamaSetupModal, SETUP_CHAT_MODEL, SETUP_EMBED_MODEL, canOfferOllamaSetup } from './installer.js';
 import { ToolListModal } from './modals.js';
@@ -12,7 +13,7 @@ import { VaultTools } from './vault-tools.js';
 export function textSetting(containerEl, p, name, desc, key, opts = {}) {
   return new Setting(containerEl).setName(name).setDesc(desc).addText((t) => {
     t.setValue(String(p.settings[key])).onChange(async (v) => {
-      p.settings[key] = opts.number ? (Number(v) || DEFAULT_SETTINGS[key]) : v.trim();
+      p.settings[key] = opts.number ? parseNumber(v, DEFAULT_SETTINGS[key], opts.min) : v.trim();
       await p.saveSettings();
     });
     if (opts.number) t.inputEl.type = 'number';
@@ -336,21 +337,15 @@ export class VaultChatSettingTab extends PluginSettingTab {
     const p = this.plugin;
     containerEl.empty();
 
-    const text = (name, desc, key, opts = {}) => new Setting(containerEl).setName(name).setDesc(desc).addText((t) => {
-      t.setValue(String(p.settings[key])).onChange(async (v) => {
-        p.settings[key] = opts.number ? (Number(v) || DEFAULT_SETTINGS[key]) : v.trim();
-        await p.saveSettings();
-      });
-      if (opts.number) t.inputEl.type = 'number';
-    });
+    const text = (name, desc, key, opts = {}) => textSetting(containerEl, p, name, desc, key, opts);
 
     this.renderProvidersSection(containerEl);
     this.renderModelsSection(containerEl);
     this.renderVisionSection(containerEl);
     containerEl.createEl('h3', { text: 'Generation' });
     text('Temperature', '0 = focused, 1 = creative.', 'temperature', { number: true });
-    text('Context window (num_ctx)', 'Local Ollama models only (cloud models use their own): tokens the model may use per request. 32768 leaves room for the tools and plenty of notes; lower it if the model loads slowly or runs out of memory.', 'numCtx', { number: true });
-    text('Keep model loaded (minutes)', 'Ollama only. While the model stays loaded, the instructions and tools at the start of the prompt are reused from its cache instead of being processed again for every message. -1 = always.', 'keepAliveMinutes', { number: true });
+    text('Context window (num_ctx)', 'Local Ollama models only (cloud models use their own): tokens the model may use per request. 32768 leaves room for the tools and plenty of notes; lower it if the model loads slowly or runs out of memory.', 'numCtx', { number: true, min: 512 });
+    text('Keep model loaded (minutes)', 'Ollama only. While the model stays loaded, the instructions and tools at the start of the prompt are reused from its cache instead of being processed again for every message. -1 = always.', 'keepAliveMinutes', { number: true, min: -1 });
 
     containerEl.createEl('h3', { text: 'Retrieval' });
     new Setting(containerEl).setName('Only relevant excerpts')
@@ -497,7 +492,8 @@ export class VaultChatSettingTab extends PluginSettingTab {
     new Setting(containerEl).setName('Excluded folders').setDesc('One per line (or comma separated). Notes in these folders are not indexed.')
       .addTextArea((t) => {
         t.setPlaceholder('Templates\nArchive/Old').setValue(p.settings.excludedFolders)
-          .onChange(async (v) => { p.settings.excludedFolders = v; await p.saveSettings(); });
+          .onChange(async (v) => { p.settings.excludedFolders = v; p.flat = null; await p.saveSettings(); }); // hidden from search right away
+        t.inputEl.addEventListener('change', rerun); // leaving the field: update the index
         t.inputEl.rows = 3;
       });
     new Setting(containerEl).setName('Compact index')

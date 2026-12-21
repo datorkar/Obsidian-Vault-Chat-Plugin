@@ -43,9 +43,12 @@ export function isOllamaCloudModel(name, tag) {
 /** True for this computer, the local network, Tailscale-style ranges and bare host names. */
 export function isLocalUrl(url) {
   let host;
-  try { host = new URL(normalizeUrl(url)).hostname.toLowerCase().replace(/^\[|\]$/g, ''); } catch (_) { return false; }
+  try { host = new URL(normalizeUrl(url)).hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, ''); } catch (_) { return false; }
   if (!host) return false;
-  if (host === 'localhost' || host === '::1' || /\.(local|lan|home|internal|localdomain|home\.arpa)$/.test(host)) return true;
+  // An IPv4 address written as IPv6 (::ffff:127.0.0.1, which URL turns into ::ffff:7f00:1).
+  const v4 = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
+  if (v4) { const a = parseInt(v4[1], 16); const b = parseInt(v4[2], 16); host = [a >> 8, a & 255, b >> 8, b & 255].join('.'); }
+  if (host === 'localhost' || host === '::' || host === '::1' || /\.(local|lan|home|internal|localdomain|home\.arpa)$/.test(host)) return true;
   const m = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(host);
   if (m) {
     const a = Number(m[1]); const b = Number(m[2]);
@@ -147,6 +150,7 @@ export async function postJson(providerName, url, headers, body, { signal, strea
         res = await fetch(url, { method: 'POST', headers: Object.assign({ 'Content-Type': 'application/json' }, headers), body: JSON.stringify(b), signal });
       } catch (e) {
         if (e.name === 'AbortError') throw e;
+        if (signal && signal.aborted) throw Object.assign(new Error('stopped'), { name: 'AbortError' });
         console.warn(`[vault-chat] ${providerName}: streaming request failed, retrying without streaming`, e);
       }
       if (res) {
@@ -157,6 +161,7 @@ export async function postJson(providerName, url, headers, body, { signal, strea
       }
     }
     const r = await requestUrl({ url, method: 'POST', contentType: 'application/json', headers, body: JSON.stringify(Object.assign({}, b, { stream: false })), throw: false });
+    if (signal && signal.aborted) throw Object.assign(new Error('stopped'), { name: 'AbortError' }); // requestUrl can't be cancelled
     if (r.status >= 200 && r.status < 300) return { streamed: false, json: r.json };
     let j = null; try { j = r.json; } catch (_) { /* ignore */ }
     return { error: { status: r.status, msg: errorText(j, r.text) } };

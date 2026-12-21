@@ -95,7 +95,14 @@ export class ChatStore {
   }
 
   /** Save a chat and update the list; keeps at most `max` chats (oldest dropped). */
-  async save(chat, max = 200) {
+  save(chat, max = 200) {
+    // One at a time: each save rewrites the list.
+    const run = (this.saving || Promise.resolve()).then(() => this.writeChat(chat, max));
+    this.saving = run.catch(() => {});
+    return run;
+  }
+
+  async writeChat(chat, max) {
     await this.ensureDir();
     chat.updated = Date.now();
     await this.adapter.write(this.path(chat.id), JSON.stringify(chat));

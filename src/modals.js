@@ -3,16 +3,22 @@ import { toolSignature } from './tool-args.js';
 import { VaultTools } from './vault-tools.js';
 
 export class ConfirmEditModal extends Modal {
-  constructor(app, { title, path, diff, note }, resolve) {
+  /**
+   * @param {any} app
+   * @param {{ title: string, path: string, diff?: any[] | null, note?: string | null, approveText?: string, rejectText?: string, onApproveAll?: () => void }} opts
+   *   onApproveAll: offers "Apply all for this answer"
+   * @param {(ok: boolean) => void} resolve
+   */
+  constructor(app, opts, resolve) {
     super(app);
-    this.opts = { title, path, diff, note };
+    this.opts = opts;
     this.resolve = resolve;
     this.answered = false;
   }
 
   onOpen() {
     const { contentEl } = this;
-    const { title, path, diff, note } = this.opts;
+    const { title, path, diff, note, approveText = 'Apply', rejectText = 'Reject', onApproveAll } = this.opts;
     this.modalEl.addClass('vco-modal');
     contentEl.createEl('h3', { text: title });
     contentEl.createDiv({ cls: 'vco-modal-path', text: path });
@@ -38,11 +44,19 @@ export class ConfirmEditModal extends Modal {
       flushSkip();
     }
     const row = contentEl.createDiv({ cls: 'modal-button-container' });
-    const reject = row.createEl('button', { text: 'Reject' });
+    const reject = row.createEl('button', { text: rejectText });
     reject.onclick = () => this.answer(false);
-    const approve = row.createEl('button', { text: 'Apply', cls: 'mod-cta' });
+    if (onApproveAll) {
+      const all = row.createEl('button', { text: 'Apply all for this answer', attr: { title: 'Apply this and every further change of this answer without asking. The next message asks again.' } });
+      all.onclick = () => { onApproveAll(); this.answer(true); };
+    }
+    const approve = row.createEl('button', { text: approveText, cls: 'mod-cta', attr: { title: 'Ctrl/Cmd+Enter' } });
     approve.onclick = () => this.answer(true);
-    window.setTimeout(() => approve.focus(), 0);
+    // The dialog can open while you're typing: no button has the focus, so Enter or Space can't
+    // approve by accident. Ctrl/Cmd+Enter approves.
+    this.modalEl.tabIndex = -1;
+    this.modalEl.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); this.answer(true); } });
+    window.setTimeout(() => this.modalEl.focus(), 0);
   }
 
   answer(ok) {

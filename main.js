@@ -67,6 +67,16 @@ function citedNumbers(text) {
   return [...out];
 }
 __name(citedNumbers, "citedNumbers");
+function replaceCitations(text, fn) {
+  return String(text || "").replace(/\[\d{1,3}(?:\s*[,–-]\s*\d{1,3})*\]/g, (m) => fn(citedNumbers(m)) ?? m);
+}
+__name(replaceCitations, "replaceCitations");
+function parseNumber(text, fallback, min = 0) {
+  const t = String(text ?? "").trim();
+  const n = Number(t);
+  return t === "" || !Number.isFinite(n) || n < min ? fallback : n;
+}
+__name(parseNumber, "parseNumber");
 var STOPWORDS = new Set("about above after again against also among another because been before being below between both cannot could does doing down during each from further have having here into itself just more most must only other over same should some such than that their them then there these they this those through under until very what when where which while will with would your yours yourself the and for are but not you all any can had her was one our out has his how its may new now old see two way who did get let put say she too use".split(" "));
 function wordsOf(text) {
   return new Set(String(text || "").toLowerCase().normalize("NFKD").replace(/[^\p{L}\p{N}\s]/gu, " ").split(/\s+/).filter((w) => w.length >= 4 && !STOPWORDS.has(w) && !/^\d+$/.test(w)));
@@ -1282,12 +1292,18 @@ __name(isOllamaCloudModel, "isOllamaCloudModel");
 function isLocalUrl(url) {
   let host;
   try {
-    host = new URL(normalizeUrl(url)).hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    host = new URL(normalizeUrl(url)).hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
   } catch (_) {
     return false;
   }
   if (!host) return false;
-  if (host === "localhost" || host === "::1" || /\.(local|lan|home|internal|localdomain|home\.arpa)$/.test(host)) return true;
+  const v4 = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
+  if (v4) {
+    const a = parseInt(v4[1], 16);
+    const b = parseInt(v4[2], 16);
+    host = [a >> 8, a & 255, b >> 8, b & 255].join(".");
+  }
+  if (host === "localhost" || host === "::" || host === "::1" || /\.(local|lan|home|internal|localdomain|home\.arpa)$/.test(host)) return true;
   const m = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(host);
   if (m) {
     const a = Number(m[1]);
@@ -1381,6 +1397,7 @@ async function postJson(providerName, url, headers, body, { signal, stream = tru
         res = await fetch(url, { method: "POST", headers: Object.assign({ "Content-Type": "application/json" }, headers), body: JSON.stringify(b), signal });
       } catch (e) {
         if (e.name === "AbortError") throw e;
+        if (signal && signal.aborted) throw Object.assign(new Error("stopped"), { name: "AbortError" });
         console.warn(`[vault-chat] ${providerName}: streaming request failed, retrying without streaming`, e);
       }
       if (res) {
@@ -1395,6 +1412,7 @@ async function postJson(providerName, url, headers, body, { signal, stream = tru
       }
     }
     const r = await (0, import_obsidian2.requestUrl)({ url, method: "POST", contentType: "application/json", headers, body: JSON.stringify(Object.assign({}, b, { stream: false })), throw: false });
+    if (signal && signal.aborted) throw Object.assign(new Error("stopped"), { name: "AbortError" });
     if (r.status >= 200 && r.status < 300) return { streamed: false, json: r.json };
     let j = null;
     try {
@@ -2556,21 +2574,203 @@ function countOccurrences(hay, needle) {
 }
 __name(countOccurrences, "countOccurrences");
 
+// src/tool-defs.js
+var S = /* @__PURE__ */ __name((description) => description ? { type: "string", description } : { type: "string" }, "S");
+var I = /* @__PURE__ */ __name((description) => description ? { type: "integer", description } : { type: "integer" }, "I");
+var Num = /* @__PURE__ */ __name(() => ({ type: "number" }), "Num");
+var Bool = /* @__PURE__ */ __name((description) => description ? { type: "boolean", description } : { type: "boolean" }, "Bool");
+var Arr = /* @__PURE__ */ __name((items, description) => description ? { type: "array", items, description } : { type: "array", items }, "Arr");
+var Enum = /* @__PURE__ */ __name((values) => ({ type: "string", enum: values }), "Enum");
+var Obj = /* @__PURE__ */ __name((description) => ({ type: "object", description }), "Obj");
+var STR = { type: "string" };
+function tool(name, description, properties, required = []) {
+  const parameters = { type: "object", properties };
+  if (required.length) parameters.required = required;
+  return { type: "function", function: { name, description, parameters } };
+}
+__name(tool, "tool");
+var ID = 'id like "a3f9c2", or the card text/group name';
+function withExample(def, example) {
+  def.function.description += ` Example: ${JSON.stringify(example)}`;
+  return def;
+}
+__name(withExample, "withExample");
+var READ_TOOLS = [
+  withExample(tool("search_vault", "Search notes, canvases and PDFs by meaning and keywords; returns paths and snippets. Optional filters narrow it down", {
+    query: S("Keywords or a question"),
+    folder: S("Only in this folder"),
+    tag: S("Only notes with this tag"),
+    after: S("Modified after: 2024-05-01 or 7d/2w/3m"),
+    before: S(),
+    property: Obj('Only notes whose properties match, e.g. {"status": "active"}')
+  }, ["query"]), { query: "project deadlines", folder: "Work" }),
+  withExample(tool("read_note", "Read a note, canvas (shows card ids), base (YAML) or PDF", {
+    path: S('Vault path, e.g. "Projects/Plan.md"')
+  }, ["path"]), { path: "Projects/Plan.md" }),
+  withExample(tool("list_notes", "List the folders and files inside a folder", {
+    folder: S('Folder path; "" for the whole vault')
+  }), { folder: "Projects" })
+];
+var WRITE_TOOLS = [
+  // ---- notes
+  withExample(tool("create_note", "Create a new note (fails if it exists)", {
+    path: S('New path incl. folder, e.g. "Ideas/Garden.md"'),
+    content: S("Full Markdown")
+  }, ["path", "content"]), { path: "Ideas/Garden.md", content: "# Garden\n- tomatoes" }),
+  withExample(tool("replace_in_note", "Replace text in a note", {
+    path: S(),
+    find: S("Exact current text, copied from read_note; must occur once"),
+    replace: S('New text; "" deletes')
+  }, ["path", "find", "replace"]), { path: "Todo.md", find: "- eggs", replace: "- eggs (bought)" }),
+  withExample(tool("append_to_note", "Add text at the end of a note, or at the end of a heading's section", {
+    path: S(),
+    content: S("Markdown to add"),
+    heading: S("Heading text without #")
+  }, ["path", "content"]), { path: "Todo.md", content: "- milk", heading: "Shopping" }),
+  withExample(tool("overwrite_note", "Replace a whole note (only for big rewrites)", {
+    path: S(),
+    content: S("Complete new Markdown")
+  }, ["path", "content"]), { path: "Draft.md", content: "# Draft\nNew text" }),
+  withExample(tool("set_note_properties", "Set or remove frontmatter properties; the rest of the note stays", {
+    path: S(),
+    properties: Obj("Property \u2192 value"),
+    remove: Arr(STR, "Property names to delete")
+  }, ["path"]), { path: "Projects/Plan.md", properties: { status: "done", tags: ["project"] } }),
+  withExample(tool("move_note", "Rename or move a note, canvas, base or PDF; links update", {
+    path: S("Current path"),
+    new_path: S("Full new path incl. folder and extension")
+  }, ["path", "new_path"]), { path: "Inbox/Idea.md", new_path: "Projects/Idea.md" }),
+  // ---- folders
+  withExample(tool("create_folder", "Create a folder (and missing parents)", {
+    path: S("Folder path")
+  }, ["path"]), { path: "Projects/2026" }),
+  withExample(tool("move_folder", "Rename or move a folder with its contents; links update", {
+    path: S("Current folder path"),
+    new_path: S("Full new folder path")
+  }, ["path", "new_path"]), { path: "Old", new_path: "Archive/Old" }),
+  // ---- canvases
+  withExample(tool("create_canvas", "Create a new canvas, optionally with groups and cards (laid out automatically)", {
+    path: S('e.g. "Maps/Home.canvas"'),
+    groups: Arr(STR, "Group names"),
+    cards: Arr({
+      type: "object",
+      properties: { text: S("Card text"), note: S("Note/image/PDF path"), url: S("Web address"), group: S("A name from groups"), connect_from: I("Number of an earlier card (1 = first) to draw an arrow from"), connection_label: S("Arrow text") }
+    }, "Each card has one of text, note or url")
+  }, ["path"]), { path: "Home.canvas", groups: ["Ideas"], cards: [{ text: "Plant herbs", group: "Ideas" }, { note: "Garden.md", connect_from: 1 }] }),
+  withExample(tool("add_canvas_card", "Add one card to a canvas: give text, note or url", {
+    path: S(),
+    text: S("Card text"),
+    note: S("Note/image/PDF path"),
+    url: S("Web address"),
+    group: S("Group: " + ID),
+    connect_from: S("Arrow from card: " + ID),
+    connection_label: S("Arrow text")
+  }, ["path"]), { path: "Home.canvas", text: "Water plants", group: "Ideas" }),
+  withExample(tool("add_canvas_group", "Add a group, empty or drawn around existing cards", {
+    path: S(),
+    label: S("Group name"),
+    cards: Arr(STR, "Cards inside: " + ID),
+    color: S('"1"-"6", "#hex" or "none"')
+  }, ["path", "label"]), { path: "Home.canvas", label: "Done", cards: ["a3f9c2"] }),
+  withExample(tool("edit_canvas_card", "Change a card's text/note/url, a group's label, or a color", {
+    path: S(),
+    card: S(ID),
+    text: S("New text (text cards)"),
+    note: S("New path (note cards)"),
+    url: S("New address (link cards)"),
+    label: S("New name (groups)"),
+    color: S('"1" red, "2" orange, "3" yellow, "4" green, "5" cyan, "6" purple, "#hex" or "none"')
+  }, ["path", "card"]), { path: "Home.canvas", card: "a3f9c2", text: "Water plants daily" }),
+  withExample(tool("move_canvas_card", "Move a card or group: into a group, next to a card, out of its group, or to x,y", {
+    path: S(),
+    card: S(ID),
+    group: S("Target group: " + ID),
+    next_to: S("Card to go beside: " + ID),
+    side: Enum(["right", "left", "above", "below"]),
+    out_of_group: Bool("true = take it out of its group"),
+    x: Num(),
+    y: Num()
+  }, ["path", "card"]), { path: "Home.canvas", card: "Water plants", group: "Done" }),
+  withExample(tool("connect_canvas_cards", "Draw or relabel an arrow from one card to another; remove: true deletes it", {
+    path: S(),
+    from: S(ID),
+    to: S(ID),
+    label: S("Arrow text"),
+    remove: Bool("true = delete the arrow")
+  }, ["path", "from", "to"]), { path: "Home.canvas", from: "a3f9c2", to: "b71e04", label: "next" }),
+  withExample(tool("delete_canvas_card", "Delete a card and its arrows; for a group only the frame (its cards stay)", {
+    path: S(),
+    card: S(ID)
+  }, ["path", "card"]), { path: "Home.canvas", card: "a3f9c2" }),
+  // ---- bases
+  withExample(tool("save_base", "Create a base (.base: a live table/cards/list of notes matching filters) or update one; given parts replace those parts", {
+    path: S('e.g. "Projects.base"'),
+    filters: Arr(STR, 'Expressions, e.g. file.hasTag("project"), file.inFolder("Projects"), status != "done"'),
+    match: Enum(["all", "any"]),
+    views: Arr({
+      type: "object",
+      properties: { type: Enum(["table", "cards", "list"]), name: S(), order: Arr(STR, "Columns: file.name, a property name, or formula.x"), filters: Arr(STR), group_by: S("Property"), limit: { type: "integer" } },
+      required: ["type", "name"]
+    }),
+    formulas: Obj("Name \u2192 expression, used as formula.name"),
+    content: S("Complete .base YAML instead of the parts")
+  }, ["path"]), { path: "Projects.base", filters: ['file.inFolder("Projects")'], views: [{ type: "table", name: "All", order: ["file.name", "status"] }] })
+];
+var toolDef = /* @__PURE__ */ __name((name) => [READ_TOOLS, WEB_TOOLS, WRITE_TOOLS].map((list) => list.find((t) => t.function.name === name)).find(Boolean) || null, "toolDef");
+var TOOL_GROUPS = {
+  create_note: "notes",
+  replace_in_note: "notes",
+  append_to_note: "notes",
+  overwrite_note: "notes",
+  set_note_properties: "notes",
+  move_note: "notes",
+  create_folder: "folders",
+  move_folder: "folders",
+  create_canvas: "canvas",
+  add_canvas_card: "canvas",
+  add_canvas_group: "canvas",
+  edit_canvas_card: "canvas",
+  move_canvas_card: "canvas",
+  connect_canvas_cards: "canvas",
+  delete_canvas_card: "canvas",
+  save_base: "bases"
+};
+var WEB_TOOLS = [
+  withExample(tool("web_search", "Search the web; returns titles, addresses and snippets. images: true finds pictures instead", {
+    query: S("Search terms"),
+    images: Bool("true = image search")
+  }, ["query"]), { query: "obsidian bases formulas" }),
+  withExample(tool("read_web_page", "Read the text of a web page or online PDF (from web_search or the user)", {
+    url: S("Full https:// address"),
+    start: I("Character to continue from, when the page was cut off")
+  }, ["url"]), { url: "https://help.obsidian.md/bases" }),
+  withExample(tool("view_web_image", "Download an image from the web and look at it", {
+    url: S("Image address (from web_search with images: true, or read_web_page)"),
+    question: S("What to look for")
+  }, ["url"]), { url: "https://example.com/photo.jpg", question: "What plant is this?" })
+];
+
 // src/vault-tools.js
 var import_obsidian5 = require("obsidian");
 
 // src/modals.js
 var import_obsidian4 = require("obsidian");
 var _ConfirmEditModal = class _ConfirmEditModal extends import_obsidian4.Modal {
-  constructor(app, { title, path, diff, note }, resolve) {
+  /**
+   * @param {any} app
+   * @param {{ title: string, path: string, diff?: any[] | null, note?: string | null, approveText?: string, rejectText?: string, onApproveAll?: () => void }} opts
+   *   onApproveAll: offers "Apply all for this answer"
+   * @param {(ok: boolean) => void} resolve
+   */
+  constructor(app, opts, resolve) {
     super(app);
-    this.opts = { title, path, diff, note };
+    this.opts = opts;
     this.resolve = resolve;
     this.answered = false;
   }
   onOpen() {
     const { contentEl } = this;
-    const { title, path, diff, note } = this.opts;
+    const { title, path, diff, note, approveText = "Apply", rejectText = "Reject", onApproveAll } = this.opts;
     this.modalEl.addClass("vco-modal");
     contentEl.createEl("h3", { text: title });
     contentEl.createDiv({ cls: "vco-modal-path", text: path });
@@ -2598,11 +2798,25 @@ var _ConfirmEditModal = class _ConfirmEditModal extends import_obsidian4.Modal {
       flushSkip();
     }
     const row = contentEl.createDiv({ cls: "modal-button-container" });
-    const reject = row.createEl("button", { text: "Reject" });
+    const reject = row.createEl("button", { text: rejectText });
     reject.onclick = () => this.answer(false);
-    const approve = row.createEl("button", { text: "Apply", cls: "mod-cta" });
+    if (onApproveAll) {
+      const all = row.createEl("button", { text: "Apply all for this answer", attr: { title: "Apply this and every further change of this answer without asking. The next message asks again." } });
+      all.onclick = () => {
+        onApproveAll();
+        this.answer(true);
+      };
+    }
+    const approve = row.createEl("button", { text: approveText, cls: "mod-cta", attr: { title: "Ctrl/Cmd+Enter" } });
     approve.onclick = () => this.answer(true);
-    window.setTimeout(() => approve.focus(), 0);
+    this.modalEl.tabIndex = -1;
+    this.modalEl.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        this.answer(true);
+      }
+    });
+    window.setTimeout(() => this.modalEl.focus(), 0);
   }
   answer(ok) {
     if (this.answered) return;
@@ -3437,181 +3651,179 @@ function decodeVectors(buf) {
 }
 __name(decodeVectors, "decodeVectors");
 
-// src/tool-defs.js
-var S = /* @__PURE__ */ __name((description) => description ? { type: "string", description } : { type: "string" }, "S");
-var I = /* @__PURE__ */ __name((description) => description ? { type: "integer", description } : { type: "integer" }, "I");
-var Num = /* @__PURE__ */ __name(() => ({ type: "number" }), "Num");
-var Bool = /* @__PURE__ */ __name((description) => description ? { type: "boolean", description } : { type: "boolean" }, "Bool");
-var Arr = /* @__PURE__ */ __name((items, description) => description ? { type: "array", items, description } : { type: "array", items }, "Arr");
-var Enum = /* @__PURE__ */ __name((values) => ({ type: "string", enum: values }), "Enum");
-var Obj = /* @__PURE__ */ __name((description) => ({ type: "object", description }), "Obj");
-var STR = { type: "string" };
-function tool(name, description, properties, required = []) {
-  const parameters = { type: "object", properties };
-  if (required.length) parameters.required = required;
-  return { type: "function", function: { name, description, parameters } };
+// src/web-safety.js
+function urlKey(url) {
+  let u;
+  try {
+    u = new URL(String(url || "").trim());
+  } catch (_) {
+    return "";
+  }
+  if (!/^https?:$/.test(u.protocol)) return "";
+  const user = u.username || u.password ? `${u.username}:${u.password}@` : "";
+  return `${user}${u.host}${u.pathname.replace(/\/+$/, "")}${u.search}`;
 }
-__name(tool, "tool");
-var ID = 'id like "a3f9c2", or the card text/group name';
-function withExample(def, example) {
-  def.function.description += ` Example: ${JSON.stringify(example)}`;
-  return def;
+__name(urlKey, "urlKey");
+function urlsInText(text, { bare = false } = {}) {
+  const out = [];
+  const re = bare ? /https?:\/\/[^\s<>"'`]+|(?<![\p{L}\p{N}@./-])(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?(?:\/[^\s<>"'`]*)?/giu : /https?:\/\/[^\s<>"'`]+/gi;
+  for (const m of String(text || "").matchAll(re)) {
+    const raw = /^https?:/i.test(m[0]) ? m[0] : `https://${m[0]}`;
+    out.push(raw);
+    const trimmed = raw.replace(/[).,;:!?\]}*_|]+$/, "");
+    if (trimmed !== raw) out.push(trimmed);
+    const cut = raw.split(/[)\]]/)[0];
+    if (cut !== raw && cut !== trimmed) out.push(cut);
+  }
+  return out;
 }
-__name(withExample, "withExample");
-var READ_TOOLS = [
-  withExample(tool("search_vault", "Search notes, canvases and PDFs by meaning and keywords; returns paths and snippets. Optional filters narrow it down", {
-    query: S("Keywords or a question"),
-    folder: S("Only in this folder"),
-    tag: S("Only notes with this tag"),
-    after: S("Modified after: 2024-05-01 or 7d/2w/3m"),
-    before: S(),
-    property: Obj('Only notes whose properties match, e.g. {"status": "active"}')
-  }, ["query"]), { query: "project deadlines", folder: "Work" }),
-  withExample(tool("read_note", "Read a note, canvas (shows card ids), base (YAML) or PDF", {
-    path: S('Vault path, e.g. "Projects/Plan.md"')
-  }, ["path"]), { path: "Projects/Plan.md" }),
-  withExample(tool("list_notes", "List the folders and files inside a folder", {
-    folder: S('Folder path; "" for the whole vault')
-  }), { folder: "Projects" })
-];
-var WRITE_TOOLS = [
-  // ---- notes
-  withExample(tool("create_note", "Create a new note (fails if it exists)", {
-    path: S('New path incl. folder, e.g. "Ideas/Garden.md"'),
-    content: S("Full Markdown")
-  }, ["path", "content"]), { path: "Ideas/Garden.md", content: "# Garden\n- tomatoes" }),
-  withExample(tool("replace_in_note", "Replace text in a note", {
-    path: S(),
-    find: S("Exact current text, copied from read_note; must occur once"),
-    replace: S('New text; "" deletes')
-  }, ["path", "find", "replace"]), { path: "Todo.md", find: "- eggs", replace: "- eggs (bought)" }),
-  withExample(tool("append_to_note", "Add text at the end of a note, or at the end of a heading's section", {
-    path: S(),
-    content: S("Markdown to add"),
-    heading: S("Heading text without #")
-  }, ["path", "content"]), { path: "Todo.md", content: "- milk", heading: "Shopping" }),
-  withExample(tool("overwrite_note", "Replace a whole note (only for big rewrites)", {
-    path: S(),
-    content: S("Complete new Markdown")
-  }, ["path", "content"]), { path: "Draft.md", content: "# Draft\nNew text" }),
-  withExample(tool("set_note_properties", "Set or remove frontmatter properties; the rest of the note stays", {
-    path: S(),
-    properties: Obj("Property \u2192 value"),
-    remove: Arr(STR, "Property names to delete")
-  }, ["path"]), { path: "Projects/Plan.md", properties: { status: "done", tags: ["project"] } }),
-  withExample(tool("move_note", "Rename or move a note, canvas, base or PDF; links update", {
-    path: S("Current path"),
-    new_path: S("Full new path incl. folder and extension")
-  }, ["path", "new_path"]), { path: "Inbox/Idea.md", new_path: "Projects/Idea.md" }),
-  // ---- folders
-  withExample(tool("create_folder", "Create a folder (and missing parents)", {
-    path: S("Folder path")
-  }, ["path"]), { path: "Projects/2026" }),
-  withExample(tool("move_folder", "Rename or move a folder with its contents; links update", {
-    path: S("Current folder path"),
-    new_path: S("Full new folder path")
-  }, ["path", "new_path"]), { path: "Old", new_path: "Archive/Old" }),
-  // ---- canvases
-  withExample(tool("create_canvas", "Create a new canvas, optionally with groups and cards (laid out automatically)", {
-    path: S('e.g. "Maps/Home.canvas"'),
-    groups: Arr(STR, "Group names"),
-    cards: Arr({
-      type: "object",
-      properties: { text: S("Card text"), note: S("Note/image/PDF path"), url: S("Web address"), group: S("A name from groups"), connect_from: I("Number of an earlier card (1 = first) to draw an arrow from"), connection_label: S("Arrow text") }
-    }, "Each card has one of text, note or url")
-  }, ["path"]), { path: "Home.canvas", groups: ["Ideas"], cards: [{ text: "Plant herbs", group: "Ideas" }, { note: "Garden.md", connect_from: 1 }] }),
-  withExample(tool("add_canvas_card", "Add one card to a canvas: give text, note or url", {
-    path: S(),
-    text: S("Card text"),
-    note: S("Note/image/PDF path"),
-    url: S("Web address"),
-    group: S("Group: " + ID),
-    connect_from: S("Arrow from card: " + ID),
-    connection_label: S("Arrow text")
-  }, ["path"]), { path: "Home.canvas", text: "Water plants", group: "Ideas" }),
-  withExample(tool("add_canvas_group", "Add a group, empty or drawn around existing cards", {
-    path: S(),
-    label: S("Group name"),
-    cards: Arr(STR, "Cards inside: " + ID),
-    color: S('"1"-"6", "#hex" or "none"')
-  }, ["path", "label"]), { path: "Home.canvas", label: "Done", cards: ["a3f9c2"] }),
-  withExample(tool("edit_canvas_card", "Change a card's text/note/url, a group's label, or a color", {
-    path: S(),
-    card: S(ID),
-    text: S("New text (text cards)"),
-    note: S("New path (note cards)"),
-    url: S("New address (link cards)"),
-    label: S("New name (groups)"),
-    color: S('"1" red, "2" orange, "3" yellow, "4" green, "5" cyan, "6" purple, "#hex" or "none"')
-  }, ["path", "card"]), { path: "Home.canvas", card: "a3f9c2", text: "Water plants daily" }),
-  withExample(tool("move_canvas_card", "Move a card or group: into a group, next to a card, out of its group, or to x,y", {
-    path: S(),
-    card: S(ID),
-    group: S("Target group: " + ID),
-    next_to: S("Card to go beside: " + ID),
-    side: Enum(["right", "left", "above", "below"]),
-    out_of_group: Bool("true = take it out of its group"),
-    x: Num(),
-    y: Num()
-  }, ["path", "card"]), { path: "Home.canvas", card: "Water plants", group: "Done" }),
-  withExample(tool("connect_canvas_cards", "Draw or relabel an arrow from one card to another; remove: true deletes it", {
-    path: S(),
-    from: S(ID),
-    to: S(ID),
-    label: S("Arrow text"),
-    remove: Bool("true = delete the arrow")
-  }, ["path", "from", "to"]), { path: "Home.canvas", from: "a3f9c2", to: "b71e04", label: "next" }),
-  withExample(tool("delete_canvas_card", "Delete a card and its arrows; for a group only the frame (its cards stay)", {
-    path: S(),
-    card: S(ID)
-  }, ["path", "card"]), { path: "Home.canvas", card: "a3f9c2" }),
-  // ---- bases
-  withExample(tool("save_base", "Create a base (.base: a live table/cards/list of notes matching filters) or update one; given parts replace those parts", {
-    path: S('e.g. "Projects.base"'),
-    filters: Arr(STR, 'Expressions, e.g. file.hasTag("project"), file.inFolder("Projects"), status != "done"'),
-    match: Enum(["all", "any"]),
-    views: Arr({
-      type: "object",
-      properties: { type: Enum(["table", "cards", "list"]), name: S(), order: Arr(STR, "Columns: file.name, a property name, or formula.x"), filters: Arr(STR), group_by: S("Property"), limit: { type: "integer" } },
-      required: ["type", "name"]
-    }),
-    formulas: Obj("Name \u2192 expression, used as formula.name"),
-    content: S("Complete .base YAML instead of the parts")
-  }, ["path"]), { path: "Projects.base", filters: ['file.inFolder("Projects")'], views: [{ type: "table", name: "All", order: ["file.name", "status"] }] })
-];
-var toolDef = /* @__PURE__ */ __name((name) => [READ_TOOLS, WEB_TOOLS, WRITE_TOOLS].map((list) => list.find((t) => t.function.name === name)).find(Boolean) || null, "toolDef");
-var TOOL_GROUPS = {
-  create_note: "notes",
-  replace_in_note: "notes",
-  append_to_note: "notes",
-  overwrite_note: "notes",
-  set_note_properties: "notes",
-  move_note: "notes",
-  create_folder: "folders",
-  move_folder: "folders",
-  create_canvas: "canvas",
-  add_canvas_card: "canvas",
-  add_canvas_group: "canvas",
-  edit_canvas_card: "canvas",
-  move_canvas_card: "canvas",
-  connect_canvas_cards: "canvas",
-  delete_canvas_card: "canvas",
-  save_base: "bases"
+__name(urlsInText, "urlsInText");
+function linksInHtml(html, base, max = 1e3) {
+  const out = [];
+  for (const m of String(html || "").matchAll(/<a\b[^>]*?\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
+    if (out.length >= max) break;
+    try {
+      out.push(new URL((m[1] ?? m[2]).replace(/&amp;/gi, "&"), base).href);
+    } catch (_) {
+    }
+  }
+  return out;
+}
+__name(linksInHtml, "linksInHtml");
+var _KnownUrls = class _KnownUrls {
+  constructor() {
+    this.keys = /* @__PURE__ */ new Set();
+  }
+  /** @param {any[]} urls */
+  add(...urls) {
+    for (const u of urls) {
+      const k = urlKey(u);
+      if (k) this.keys.add(k);
+    }
+  }
+  /** Every address the user wrote in a message. */
+  addUserText(text) {
+    this.add(...urlsInText(text, { bare: true }));
+  }
+  /** What a saved chat already used: its questions and web sources. */
+  addTranscript(transcript) {
+    for (const m of transcript || []) {
+      if (m.role === "user") this.addUserText(m.text);
+      for (const s of m.sources || []) if (s.url) this.add(s.url);
+    }
+  }
+  has(url) {
+    const k = urlKey(url);
+    return !!k && this.keys.has(k);
+  }
 };
-var WEB_TOOLS = [
-  withExample(tool("web_search", "Search the web; returns titles, addresses and snippets. images: true finds pictures instead", {
-    query: S("Search terms"),
-    images: Bool("true = image search")
-  }, ["query"]), { query: "obsidian bases formulas" }),
-  withExample(tool("read_web_page", "Read the text of a web page or online PDF (from web_search or the user)", {
-    url: S("Full https:// address"),
-    start: I("Character to continue from, when the page was cut off")
-  }, ["url"]), { url: "https://help.obsidian.md/bases" }),
-  withExample(tool("view_web_image", "Download an image from the web and look at it", {
-    url: S("Image address (from web_search with images: true, or read_web_page)"),
-    question: S("What to look for")
-  }, ["url"]), { url: "https://example.com/photo.jpg", question: "What plant is this?" })
-];
+__name(_KnownUrls, "KnownUrls");
+var KnownUrls = _KnownUrls;
+var PLAIN_TAG = /^<\/?(?!(?:style|script|link|iframe|object|embed|svg|math)\b)[a-z][a-z0-9]*\s*\/?>/i;
+var INLINE_TAG = /^<\/?(?:br|hr|b|i|u|s|em|strong|sub|sup|kbd|mark|small|del|ins)\b/i;
+var AUTOLINK = /^<(?:https?:\/\/|mailto:)[^\s<>]*>/i;
+var CLEAN_IMAGE = /^!\[([^[\]\\]*)\]\(\s*<?([^\s<>()\\]+)>?(?:\s+"[^"\\]*")?\s*\)/;
+function imageAllowed(src, isKnown) {
+  if (/^data:image\//i.test(src)) return true;
+  if (/^https?:\/\//i.test(src) && !src.includes("&")) return isKnown(src);
+  if (/^https?:\/\//i.test(src)) return isKnown(src) || isKnown(src.replace(/&amp;/gi, "&"));
+  return !/^[/\\]{2}|[:&]/.test(src);
+}
+__name(imageAllowed, "imageAllowed");
+function safeAnswerMarkdown(md, isKnown) {
+  const text = String(md || "");
+  if (!/!\[|<[a-z/!?]/i.test(text)) return text;
+  let fence = null;
+  let codeOk = true;
+  let spansOk = true;
+  const cleanLine = /* @__PURE__ */ __name((line) => {
+    let out = "";
+    for (let i = 0; i < line.length; ) {
+      const rest = line.slice(i);
+      const ch = line[i];
+      if (rest.startsWith("\\<")) {
+        out += "&lt;";
+        i += 2;
+        continue;
+      }
+      if (ch === "\\" && i + 1 < line.length) {
+        out += line.slice(i, i + 2);
+        i += 2;
+        continue;
+      }
+      if (ch === "`") {
+        const run = /^`+/.exec(rest)[0];
+        const close = new RegExp(`^${run}(?!\`)([\\s\\S]*?[^\`])${run}(?!\`)`).exec(rest);
+        if (!close) {
+          spansOk = false;
+          out += run;
+          i += run.length;
+          continue;
+        }
+        if (codeOk && spansOk && !close[1].includes("|") && !/\$|%%|\[\[/.test(line.slice(0, i))) {
+          out += close[0];
+          i += close[0].length;
+          continue;
+        }
+        out += run;
+        i += run.length;
+        continue;
+      }
+      if (ch === "!" && rest.startsWith("![") && !rest.startsWith("![[")) {
+        const m = CLEAN_IMAGE.exec(rest);
+        if (m && imageAllowed(m[2], isKnown)) {
+          out += m[0];
+          i += m[0].length;
+          continue;
+        }
+        if (rest.startsWith("![]")) {
+          out += "[picture]";
+          i += 3;
+          continue;
+        }
+        i += 1;
+        continue;
+      }
+      if (ch === "<" && /^<[a-z/!?]/i.test(rest)) {
+        const ok = PLAIN_TAG.exec(rest) || AUTOLINK.exec(rest);
+        if (ok) {
+          if (PLAIN_TAG.test(rest)) {
+            spansOk = false;
+            if (!INLINE_TAG.test(rest)) codeOk = false;
+          }
+          out += ok[0];
+          i += ok[0].length;
+          continue;
+        }
+        out += "&lt;";
+        i += 1;
+        continue;
+      }
+      out += ch;
+      i += 1;
+    }
+    return out;
+  }, "cleanLine");
+  return text.split("\n").map((line) => {
+    if (fence) {
+      const c = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(line);
+      if (c && c[1][0] === fence[0] && c[1].length >= fence.length) fence = null;
+      return line;
+    }
+    if (!line.trim()) {
+      spansOk = true;
+      return line;
+    }
+    const f = codeOk && spansOk && (/^(`{3,})[^`]*$/.exec(line) || /^(~{3,})/.exec(line));
+    if (f) {
+      fence = f[1];
+      return line;
+    }
+    if (/%%|\$\$/.test(line)) codeOk = false;
+    return cleanLine(line);
+  }).join("\n");
+}
+__name(safeAnswerMarkdown, "safeAnswerMarkdown");
 
 // src/web.js
 var WEB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36";
@@ -3796,6 +4008,9 @@ var _VaultTools = class _VaultTools {
     this.app = plugin.app;
     this.citations = void 0;
     this.canSeeImages = void 0;
+    this.knownUrls = new KnownUrls();
+    this.signal = null;
+    this.approveAll = false;
   }
   /** Tools offered to the model: reading tools always, write tools when edits are on and their group is enabled. */
   definitions(allowEdits) {
@@ -3851,9 +4066,47 @@ var _VaultTools = class _VaultTools {
     if (existing) throw new Error(`"${dir}" exists and is not a folder.`);
     await this.app.vault.createFolder(dir);
   }
+  /**
+   * Ask before a change (unless that's off). False when rejected or stopped.
+   * @param {string} title
+   * @param {string} path
+   * @param {any[] | null} diff
+   * @param {string} [note]
+   */
   async confirm(title, path, diff, note) {
-    if (!this.plugin.settings.confirmEdits) return true;
-    return new Promise((resolve) => new ConfirmEditModal(this.app, { title, path, diff, note }, resolve).open());
+    const stopped = /* @__PURE__ */ __name(() => !!(this.signal && this.signal.aborted), "stopped");
+    if (stopped()) return false;
+    if (!this.plugin.settings.confirmEdits || this.approveAll) return true;
+    const ok = await new Promise((resolve) => new ConfirmEditModal(this.app, { title, path, diff, note, onApproveAll: /* @__PURE__ */ __name(() => {
+      this.approveAll = true;
+    }, "onApproveAll") }, resolve).open());
+    return ok && !stopped();
+  }
+  /**
+   * May the model open this address? Yes when it's a known one; otherwise the user decides, because
+   * an address the model made up can carry text from the vault to whoever runs the server.
+   */
+  async allowUrl(u) {
+    if (this.knownUrls.has(u)) return true;
+    if (this.signal && this.signal.aborted) return false;
+    const ok = await new Promise((resolve) => new ConfirmEditModal(this.app, {
+      title: "Open this web address?",
+      path: u,
+      diff: null,
+      approveText: "Open",
+      rejectText: "Don't open",
+      note: "The model wants to open an address that isn't from your messages, the search results or a page it read. Check that it doesn't contain text from your notes: the website would receive it."
+    }, resolve).open());
+    if (ok) this.knownUrls.add(u);
+    return ok;
+  }
+  urlRefused(u) {
+    let host = u;
+    try {
+      host = new URL(u).hostname;
+    } catch (_) {
+    }
+    return { result: "The user didn't allow opening this address. Don't retry it; use web_search and open an address from its results.", action: { kind: "rejected", label: `Not opened: ${host}` } };
   }
   /**
    * Run a tool. Returns { result: string (sent to model), action?: {label, path, undo, kind} }.
@@ -3969,6 +4222,7 @@ ${h.text.length > 300 ? h.text.slice(0, 300) + "\u2026" : h.text}`;
     if (images === true || images === "true") return this.imageSearch(q);
     let { results, via } = await this.searchWith(q, false);
     results = results.filter((r) => /^https?:\/\//i.test(r.url)).slice(0, 6);
+    this.knownUrls.add(...results.map((r) => r.url));
     if (!results.length) return { result: `No web results for "${q}".`, action: { kind: "read", label: `Searched the web for \u201C${q}\u201D${via} (no results)` } };
     const num = /* @__PURE__ */ __name((r) => this.citations ? this.citations.add({ url: r.url, title: r.title, text: `${r.title}. ${r.snippet}`, via: "web" }) : null, "num");
     const text = results.map((r) => {
@@ -4036,6 +4290,7 @@ ${r.url}${r.snippet ? "\n" + r.snippet : ""}`;
   async imageSearch(q) {
     let { results, via } = await this.searchWith(q, true);
     results = results.filter((r) => /^https?:\/\//i.test(r.image)).slice(0, 8);
+    this.knownUrls.add(...results.flatMap((r) => [r.image, r.page]));
     if (!results.length) return { result: `No images found for "${q}".`, action: { kind: "read", label: `Searched the web for images of \u201C${q}\u201D${via} (none found)` } };
     const num = /* @__PURE__ */ __name((r) => this.citations ? this.citations.add({ url: r.page || r.image, title: r.title || r.image, text: r.title, via: "web" }) : null, "num");
     const text = results.map((r) => {
@@ -4052,6 +4307,7 @@ page: ${r.page}` : ""}`;
     if (u.startsWith("//")) u = "https:" + u;
     if (!/^https?:\/\//i.test(u)) throw new Error("Give the full https:// address of the image.");
     if (isLocalUrl(u)) throw new Error("view_web_image only opens public web addresses, not ones on this computer or the local network.");
+    if (!await this.allowUrl(u)) return this.urlRefused(u);
     const res = await (0, import_obsidian5.requestUrl)({ url: u, headers: { "User-Agent": WEB_UA, Accept: "image/png,image/jpeg,image/webp,image/*;q=0.8" }, throw: false });
     if (res.status >= 400) throw new Error(`The image returned HTTP ${res.status}.`);
     const bytes = res.arrayBuffer;
@@ -4083,13 +4339,18 @@ page: ${r.page}` : ""}`;
     return { result: `${tag}Image from ${u}, described by a vision model:
 ${desc}`, action };
   }
-  /** A public web page as { u, title, text, html, type }. */
-  async fetchPage(url) {
+  /** The address of a public web page, checked and completed. */
+  pageUrl(url) {
     let u = String(url || "").trim().replace(/^<|>$/g, "");
     if (!u) throw new Error('"url" is required.');
     if (!/^[a-z]+:\/\//i.test(u)) u = "https://" + u;
     if (!/^https?:\/\//i.test(u)) throw new Error("Only http(s) web addresses can be read.");
     if (isLocalUrl(u)) throw new Error("read_web_page only reads public web pages, not addresses on this computer or the local network.");
+    return u;
+  }
+  /** A public web page as { u, title, text, html, type }. */
+  async fetchPage(url) {
+    const u = this.pageUrl(url);
     const res = await withTimeout((0, import_obsidian5.requestUrl)({ url: u, headers: { "User-Agent": WEB_UA, Accept: "text/html,text/plain,application/json;q=0.9,*/*;q=0.5" }, throw: false }), 3e4, "The page didn't load within 30 seconds.");
     if (res.status >= 400) throw new Error(`The page returned HTTP ${res.status}.`);
     const type = headerOf(res, "content-type").toLowerCase();
@@ -4125,7 +4386,10 @@ ${desc}`, action };
     return { u, title: `${name} (PDF, ${pages.length} page${pages.length === 1 ? "" : "s"})`, text: pdfPagesToMarkdown(pages), html: "", type: "application/pdf" };
   }
   async readWebPage({ url, start }) {
-    const { u, title, text, html, type } = await this.fetchPage(url);
+    const asked = this.pageUrl(url);
+    if (!await this.allowUrl(asked)) return this.urlRefused(asked);
+    const { u, title, text, html, type } = await this.fetchPage(asked);
+    this.knownUrls.add(...linksInHtml(html, u), ...urlsInText(text).slice(0, 2e3));
     const res = { text: html };
     const max = Math.min(4e4, Math.max(4e3, Math.round((Number(this.plugin.settings.numCtx) || 32768) * 0.25 * 3.5)));
     const from = Math.max(0, Math.min(Number(start) || 0, text.length));
@@ -4134,6 +4398,7 @@ ${desc}`, action };
 
 (Cut off at ${from + max} of ${text.length} characters. For more, call read_web_page with start: ${from + max}.)` : "";
     const pics = from === 0 && (!type || /html/.test(type)) && this.canSeeImages !== false ? pageImages(res.text, u) : [];
+    this.knownUrls.add(...pics.map((x) => x.src));
     const picText = pics.length ? `
 
 Images on the page (view_web_image to look at one):
@@ -4211,7 +4476,9 @@ ${list.slice(0, max).join("\n")}${list.length > max ? `
         path: file.path,
         undo: /* @__PURE__ */ __name(async () => {
           const f = this.app.vault.getAbstractFileByPath(file.path);
-          if (f) await (this.app.fileManager.trashFile ? this.app.fileManager.trashFile(f) : this.app.vault.trash(f, true));
+          if (!(f instanceof import_obsidian5.TFile)) throw new Error(`${file.path} no longer exists.`);
+          if (await this.app.vault.read(f) !== text) throw new Error(`${f.path} was changed since, so it was kept.`);
+          await (this.app.fileManager.trashFile ? this.app.fileManager.trashFile(f) : this.app.vault.trash(f, true));
         }, "undo")
       }
     };
@@ -4231,7 +4498,9 @@ ${list.slice(0, max).join("\n")}${list.length > max ? `
         path: file.path,
         undo: /* @__PURE__ */ __name(async () => {
           const f = this.app.vault.getAbstractFileByPath(file.path);
-          if (f instanceof import_obsidian5.TFile) await this.app.vault.modify(f, before);
+          if (!(f instanceof import_obsidian5.TFile)) throw new Error(`${file.path} no longer exists.`);
+          if (await this.app.vault.read(f) !== next) throw new Error(`${f.path} was changed again since, so it was left as it is.`);
+          await this.app.vault.modify(f, before);
         }, "undo")
       }
     };
@@ -4569,10 +4838,7 @@ ${body}` : body.replace(/^\n+/, "");
     const p = this.cleanFolder(path);
     if (this.app.vault.getAbstractFileByPath(p)) throw new Error(`"${p}" already exists.`);
     const label = `Create folder ${p}`;
-    if (this.plugin.settings.confirmEdits) {
-      const ok = await new Promise((resolve) => new ConfirmEditModal(this.app, { title: "Create folder", path: p + "/", diff: null, note: null }, resolve).open());
-      if (!ok) return this.rejected(label);
-    }
+    if (!await this.confirm("Create folder", p + "/", null)) return this.rejected(label);
     const made = await this.makeFolders(p);
     return {
       result: `Created folder ${p}.`,
@@ -4600,16 +4866,8 @@ ${body}` : body.replace(/^\n+/, "");
     if (to.startsWith(from + "/")) throw new Error("A folder can't be moved into itself.");
     if (this.app.vault.getAbstractFileByPath(to)) throw new Error(`"${to}" already exists.`);
     const label = `Move folder ${from} \u2192 ${to}`;
-    if (this.plugin.settings.confirmEdits) {
-      const count = (folder.children || []).length;
-      const ok = await new Promise((resolve) => new ConfirmEditModal(this.app, {
-        title: "Move folder",
-        path: `${from}/  \u2192  ${to}/`,
-        diff: null,
-        note: `The folder and everything in it (${count} item${count === 1 ? "" : "s"} at the top level) move. Links are updated.`
-      }, resolve).open());
-      if (!ok) return this.rejected(label);
-    }
+    const count = (folder.children || []).length;
+    if (!await this.confirm("Move folder", `${from}/  \u2192  ${to}/`, null, `The folder and everything in it (${count} item${count === 1 ? "" : "s"} at the top level) move. Links are updated.`)) return this.rejected(label);
     const parent = to.split("/").slice(0, -1).join("/");
     if (parent) await this.makeFolders(parent);
     await this.app.fileManager.renameFile(folder, to);
@@ -4941,15 +5199,7 @@ ${body}` : body.replace(/^\n+/, "");
     if (to === f.path) return { result: "Same path, nothing to do.", action: { kind: "read", label: "No move needed" } };
     if (this.app.vault.getAbstractFileByPath(to)) throw new Error(`"${to}" already exists.`);
     const from = f.path;
-    if (this.plugin.settings.confirmEdits) {
-      const ok = await new Promise((resolve) => new ConfirmEditModal(this.app, {
-        title: "Move note",
-        path: `${from}  \u2192  ${to}`,
-        diff: null,
-        note: "Links to this note will be updated."
-      }, resolve).open());
-      if (!ok) return this.rejected(`Move ${from}`);
-    }
+    if (!await this.confirm("Move note", `${from}  \u2192  ${to}`, null, "Links to this note will be updated.")) return this.rejected(`Move ${from}`);
     await this.ensureFolder(to);
     await this.app.fileManager.renameFile(f, to);
     return {
@@ -5061,7 +5311,13 @@ var _ChatStore = class _ChatStore {
     return JSON.parse(await this.adapter.read(this.path(id)));
   }
   /** Save a chat and update the list; keeps at most `max` chats (oldest dropped). */
-  async save(chat, max = 200) {
+  save(chat, max = 200) {
+    const run = (this.saving || Promise.resolve()).then(() => this.writeChat(chat, max));
+    this.saving = run.catch(() => {
+    });
+    return run;
+  }
+  async writeChat(chat, max) {
     await this.ensureDir();
     chat.updated = Date.now();
     await this.adapter.write(this.path(chat.id), JSON.stringify(chat));
@@ -5134,19 +5390,73 @@ function mentionText(item) {
 __name(mentionText, "mentionText");
 
 // src/chat-view.js
+function newConversation() {
+  return {
+    /** @type {any[]} { role, content } (content without injected context) */
+    history: [],
+    /** @type {any[]} what was shown, for saving: { role: 'user' | 'assistant' | 'note', … } */
+    transcript: [],
+    /** @type {string | null} saved chat this conversation belongs to (set at its first answer) */
+    chatId: null,
+    /** @type {number | null} */
+    chatCreated: null,
+    /** @type {string | null} */
+    chatTitle: null,
+    /** @type {any} */
+    summary: null,
+    /** @type {Map<number, any>} */
+    turnVecs: /* @__PURE__ */ new Map(),
+    urls: new KnownUrls()
+    // web addresses the model may open without asking
+  };
+}
+__name(newConversation, "newConversation");
+var isWriteTool = /* @__PURE__ */ __name((name) => WRITE_TOOLS.some((t) => t.function.name === name), "isWriteTool");
+function namedCitations(text, register) {
+  return replaceCitations(text, (nums) => {
+    const names = nums.map((n) => register.get(n)).filter(Boolean).map((src) => src.path || src.url);
+    return names.length ? `(${names.join(", ")})` : null;
+  });
+}
+__name(namedCitations, "namedCitations");
+var stoppedError = /* @__PURE__ */ __name(() => Object.assign(new Error("stopped"), { name: "AbortError" }), "stoppedError");
+var throwIfStopped = /* @__PURE__ */ __name((signal) => {
+  if (signal.aborted) throw stoppedError();
+}, "throwIfStopped");
+function orStopped(promise, signal) {
+  return new Promise((resolve, reject) => {
+    const onAbort = /* @__PURE__ */ __name(() => reject(stoppedError()), "onAbort");
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+  });
+}
+__name(orStopped, "orStopped");
 var _ChatView = class _ChatView extends import_obsidian7.ItemView {
   constructor(leaf, plugin) {
     super(leaf);
     this.plugin = plugin;
-    this.history = [];
+    this.conv = newConversation();
+    this.lastTurn = null;
     this.abort = null;
     this.useVault = true;
-    this.tools = new VaultTools(plugin);
     this.attachments = [];
     this.objectUrls = [];
-    this.chatId = null;
-    this.chatCreated = null;
-    this.transcript = [];
+  }
+  get history() {
+    return this.conv.history;
+  }
+  get transcript() {
+    return this.conv.transcript;
+  }
+  get chatId() {
+    return this.conv.chatId;
+  }
+  set chatId(id) {
+    this.conv.chatId = id;
+  }
+  set chatTitle(title) {
+    this.conv.chatTitle = title;
   }
   getViewType() {
     return VIEW_TYPE;
@@ -5445,12 +5755,8 @@ var _ChatView = class _ChatView extends import_obsidian7.ItemView {
   }
   reset() {
     this.stop();
-    this.history = [];
-    this.turnVecs = /* @__PURE__ */ new Map();
-    this.summary = null;
-    this.chatId = null;
-    this.chatCreated = null;
-    this.transcript = [];
+    this.conv = newConversation();
+    this.lastTurn = null;
     this.showEmptyState();
   }
   /** Put text in the input (from the editor's selection actions) and optionally send it. */
@@ -5561,32 +5867,32 @@ var _ChatView = class _ChatView extends import_obsidian7.ItemView {
   }
   /* ------------------------------ saved chats ------------------------------ */
   /** Remember one exchange (and save the chat when saving is on). */
-  async recordExchange(user, assistant) {
-    if (!this.chatId) {
-      this.chatId = newChatId();
-      this.chatCreated = Date.now();
+  async recordExchange(user, assistant, conv = this.conv) {
+    if (!conv.chatId) {
+      conv.chatId = newChatId();
+      conv.chatCreated = Date.now();
     }
-    if (user) this.transcript.push(user);
-    if (assistant) this.transcript.push(assistant);
-    await this.persistChat();
+    if (user) conv.transcript.push(user);
+    if (assistant) conv.transcript.push(assistant);
+    await this.persistChat(conv);
   }
-  chatRecord() {
-    const first = this.transcript.find((m) => m.role === "user");
+  chatRecord(conv = this.conv) {
+    const first = conv.transcript.find((m) => m.role === "user");
     return {
-      id: this.chatId,
-      title: this.chatTitle || chatTitle(first ? first.text : ""),
-      created: this.chatCreated || Date.now(),
+      id: conv.chatId,
+      title: conv.chatTitle || chatTitle(first ? first.text : ""),
+      created: conv.chatCreated || Date.now(),
       model: this.plugin.settings.chatModel,
-      history: this.history,
-      summary: this.summary || null,
-      transcript: this.transcript
+      history: conv.history,
+      summary: conv.summary || null,
+      transcript: conv.transcript
     };
   }
-  async persistChat() {
+  async persistChat(conv = this.conv) {
     const p = this.plugin;
-    if (p.settings.saveChats === false || !this.chatId) return;
+    if (p.settings.saveChats === false || !conv.chatId) return;
     try {
-      await p.chats.save(this.chatRecord(), Number(p.settings.maxSavedChats) || 200);
+      await p.chats.save(this.chatRecord(conv), Number(p.settings.maxSavedChats) || 200);
     } catch (e) {
       console.warn("[vault-chat] saving the chat failed", e);
     }
@@ -5595,14 +5901,19 @@ var _ChatView = class _ChatView extends import_obsidian7.ItemView {
   async loadChat(id) {
     const chat = await this.plugin.chats.load(id);
     this.reset();
-    this.chatId = chat.id;
-    this.chatCreated = chat.created;
-    this.chatTitle = chat.title;
-    this.history = Array.isArray(chat.history) ? chat.history : [];
-    this.summary = chat.summary || null;
-    this.transcript = Array.isArray(chat.transcript) ? chat.transcript : [];
+    const conv = this.conv;
+    conv.chatId = chat.id;
+    conv.chatCreated = chat.created;
+    conv.chatTitle = chat.title;
+    conv.history = Array.isArray(chat.history) ? chat.history : [];
+    conv.summary = chat.summary || null;
+    conv.transcript = Array.isArray(chat.transcript) ? chat.transcript : [];
+    conv.urls.addTranscript(conv.transcript);
     this.messagesEl.empty();
-    for (const m of this.transcript) await this.renderSaved(m);
+    for (const m of conv.transcript) {
+      if (this.conv !== conv) return;
+      await this.renderSaved(m);
+    }
     if (!this.transcript.length) this.showEmptyState();
     this.scrollDown(true);
   }
@@ -5632,6 +5943,80 @@ var _ChatView = class _ChatView extends import_obsidian7.ItemView {
       used.any = true;
       this.renderSources(el.wrap, used);
     }
+    if (m.text) this.answerButton(this.answerBar(el.wrap), "copy", "Copy", () => this.copyAnswer(m.text));
+  }
+  /* ---------------------------- answer actions ---------------------------- */
+  /** The row of small buttons under an answer. */
+  answerBar(wrap) {
+    return wrap.querySelector(".vco-msg-footer") || wrap.createDiv({ cls: "vco-msg-footer" });
+  }
+  answerButton(bar, icon, label, onClick) {
+    const b = bar.createEl("button", { cls: "clickable-icon vco-action-btn" });
+    try {
+      (0, import_obsidian7.setIcon)(b.createSpan({ cls: "vco-action-btn-icon" }), icon);
+    } catch (_) {
+    }
+    b.createSpan({ cls: "vco-action-btn-text", text: label });
+    b.onclick = onClick;
+    return b;
+  }
+  async copyAnswer(text) {
+    try {
+      await navigator.clipboard.writeText(splitThinking(text).rest);
+      new import_obsidian7.Notice("Vault chat: answer copied.");
+    } catch (e) {
+      new import_obsidian7.Notice(`Vault chat: couldn't copy: ${e.message}`);
+    }
+  }
+  /**
+   * Offer to ask the newest question again, as it was or changed. Not after an answer that changed
+   * the vault: asking again would change it twice.
+   * @param {{ conv: any, question: string, attached: any[], research?: boolean, els: any[], history: number, transcript: number, failed: boolean, buttons?: any[] }} turn
+   *   history, transcript: how long they were before this turn
+   */
+  offerRetry(bar, turn) {
+    if (this.conv !== turn.conv) return;
+    const end = { history: turn.conv.history.length, transcript: turn.conv.transcript.length };
+    const undoTurn = /* @__PURE__ */ __name(() => {
+      const c = turn.conv;
+      if (this.abort || this.conv !== c || this.lastTurn !== turn || c.history.length !== end.history || c.transcript.length !== end.transcript) return false;
+      c.history.length = turn.history;
+      c.transcript.length = turn.transcript;
+      for (const i of [...c.turnVecs.keys()]) if (i >= turn.history) c.turnVecs.delete(i);
+      if (c.summary && c.summary.upTo > turn.history / 2) c.summary = null;
+      for (const el of turn.els) el.remove();
+      this.lastTurn = null;
+      return true;
+    }, "undoTurn");
+    turn.buttons = [
+      this.answerButton(bar, "refresh-cw", turn.failed ? "Try again" : "Regenerate", () => {
+        if (undoTurn()) {
+          if (turn.research) this.research(turn.question);
+          else this.send({ question: turn.question, attached: turn.attached });
+        }
+      }),
+      this.answerButton(bar, "pencil", "Edit question", () => {
+        if (this.inputEl.value.trim()) {
+          new import_obsidian7.Notice("Vault chat: send or clear the text in the input first.");
+          return;
+        }
+        if (!undoTurn()) return;
+        this.attachments = turn.attached.slice();
+        this.renderAttachments();
+        if (turn.research) {
+          this.researchMode = true;
+          this.researchCb.checked = true;
+        }
+        this.askWith(turn.question);
+        if (!this.messagesEl.firstChild) this.showEmptyState();
+      })
+    ];
+    this.lastTurn = turn;
+  }
+  /** A new question: only the newest answer can be asked again. */
+  clearRetry() {
+    for (const b of this.lastTurn && this.lastTurn.buttons || []) b.remove();
+    this.lastTurn = null;
   }
   /** Save the current chat as a note in the export folder and open it. */
   async exportChat() {
@@ -5713,7 +6098,8 @@ var _ChatView = class _ChatView extends import_obsidian7.ItemView {
    * Render Markdown into an empty element, with its own child component (embeds and other
    * renderers register on it), so replacing the element can release them. Returns the release.
    */
-  async renderMarkdownInto(el, md) {
+  async renderMarkdownInto(el, source) {
+    const md = safeAnswerMarkdown(source, (u) => this.conv.urls.has(u));
     const owner = this.addChild(new import_obsidian7.Component());
     if (import_obsidian7.MarkdownRenderer.render) await import_obsidian7.MarkdownRenderer.render(this.app, md, el, "", owner);
     else await import_obsidian7.MarkdownRenderer.renderMarkdown(md, el, "", owner);
@@ -5879,20 +6265,45 @@ ${h.text}`);
     }
     return { context: parts.join("\n\n---\n\n"), sources, activeRelevant, openWindow: win };
   }
-  async send() {
+  /**
+   * Send what's in the input, or (from "Regenerate") a given question with its images.
+   * @param {{ question: string, attached: any[] }} [again]
+   */
+  async send(again) {
+    if (this.abort) return;
+    if (this.running) {
+      await this.running;
+      if (this.abort) return;
+    }
     const typed = this.inputEl.value.trim();
-    if (!typed && !this.attachments.length) return;
-    const p = this.plugin;
-    if (!p.requireConfigured()) return;
-    if (this.researchMode && typed) {
+    if (!again && !typed && !this.attachments.length) return;
+    if (!this.plugin.requireConfigured()) return;
+    if (this.researchMode && typed && !again) {
       this.inputEl.value = "";
       return this.research(typed);
     }
+    const run = this.answer(again);
+    const running = run.catch(() => {
+    }).then(() => {
+      if (this.running === running) this.running = null;
+    });
+    this.running = running;
+    return run;
+  }
+  /** @param {{ question: string, attached: any[] }} [again] */
+  async answer(again) {
+    const typed = again ? again.question : this.inputEl.value.trim();
+    const p = this.plugin;
     const question = typed || (this.attachments.length > 1 ? "Describe these images." : "Describe this image.");
     const allowEdits = !!p.settings.allowEdits;
-    this.inputEl.value = "";
-    const attached = this.attachments.splice(0);
-    this.renderAttachments();
+    const attached = again ? again.attached : this.attachments.splice(0);
+    if (!again) {
+      this.inputEl.value = "";
+      this.renderAttachments();
+    }
+    this.clearRetry();
+    const conv = this.conv;
+    conv.urls.addUserText(question);
     const u = this.addMessage("user");
     u.body.setText(question);
     if (attached.length) {
@@ -5903,7 +6314,13 @@ ${h.text}`);
     a.body.removeClass("markdown-rendered");
     const status = a.body.createDiv({ cls: "vco-pending vco-live", text: "Searching your vault\u2026" });
     this.scrollDown(true);
-    this.abort = new AbortController();
+    const turn = { conv, question, attached, els: [u.wrap, a.wrap], history: conv.history.length, transcript: conv.transcript.length, failed: false };
+    const ctrl = new AbortController();
+    const { signal } = ctrl;
+    this.abort = ctrl;
+    const vt = new VaultTools(p);
+    vt.signal = signal;
+    vt.knownUrls = conv.urls;
     this.sendBtn.setText("Stop");
     let answer = "";
     const finalParts = [];
@@ -5924,11 +6341,11 @@ ${h.text}`);
       let openWindow = null;
       if (this.useVault || p.settings.includeActiveNote) {
         if (this.useVault && !p.stats().files && !allowEdits) throw new Error(p.settings.autoIndex ? "The vault is still being indexed. Try again in a moment." : 'The vault is not indexed yet. Run "Update index" from the command palette, or turn on "Keep index up to date automatically" in settings.');
-        if (p.stats().files || !this.useVault) ({ context, sources, activeRelevant, openWindow } = await this.buildContext(question, { onStatus: /* @__PURE__ */ __name((t) => status.setText(t), "onStatus") }));
+        if (p.stats().files || !this.useVault) ({ context, sources, activeRelevant, openWindow } = await orStopped(this.buildContext(question, { onStatus: /* @__PURE__ */ __name((t) => status.setText(t), "onStatus") }), signal));
       }
       const register = new SourceRegister();
       for (const src of sources) register.add(Object.assign({ via: "context" }, src));
-      this.tools.citations = register;
+      vt.citations = register;
       const maxImgs = Math.max(1, Number(p.settings.maxChatImages) || 4);
       const images = [];
       for (const a2 of attached) images.push({ name: a2.name, b64: bytesToB64(await a2.blob.arrayBuffer()), source: "attached" });
@@ -5954,12 +6371,11 @@ ${h.text}`);
         } else if (p.settings.visionModel) {
           const parts = [];
           for (let i = 0; i < images.length; i++) {
-            if (this.abort && this.abort.signal.aborted) throw Object.assign(new Error("stopped"), { name: "AbortError" });
             status.setText(`Looking at image ${i + 1} of ${images.length} with ${p.settings.visionModel}\u2026`);
             const img = images[i];
             const where = img.source === "note" ? "from the open window" : "attached by the user";
             parts.push(`### Image: ${img.name} (${where})
-${await p.describeImage(img.b64, imageQuestionPrompt(question))}`);
+${await orStopped(p.describeImage(img.b64, imageQuestionPrompt(question)), signal)}`);
           }
           imageContext = parts.join("\n\n");
           const acts = a.body.createDiv({ cls: "vco-actions" });
@@ -5970,19 +6386,19 @@ ${await p.describeImage(img.b64, imageQuestionPrompt(question))}`);
         }
       }
       const caps = await p.getModelCaps(p.settings.chatModel);
-      this.tools.canSeeImages = caps && caps.includes("vision") ? "chat" : p.settings.visionModel ? "vision" : false;
-      const tools = this.tools.definitions(allowEdits);
+      vt.canSeeImages = caps && caps.includes("vision") ? "chat" : p.settings.visionModel ? "vision" : false;
+      const tools = vt.definitions(allowEdits);
       const toolNames = tools.map((t) => t.function.name);
       let native = p.settings.toolMode !== "text" && !(caps && !caps.includes("tools")) && !(p.noNativeTools || /* @__PURE__ */ new Set()).has(p.settings.chatModel);
-      const buildSystem = /* @__PURE__ */ __name(() => p.settings.systemPrompt + toolReference(tools, { editsOn: allowEdits, disabled: allowEdits ? this.tools.disabledToolNames() : [], native }) + (allowEdits ? AGENT_PROMPT : READONLY_PROMPT) + (toolNames.includes("web_search") ? WEB_PROMPT : ""), "buildSystem");
+      const buildSystem = /* @__PURE__ */ __name(() => p.settings.systemPrompt + toolReference(tools, { editsOn: allowEdits, disabled: allowEdits ? vt.disabledToolNames() : [], native }) + (allowEdits ? AGENT_PROMPT : READONLY_PROMPT) + (toolNames.includes("web_search") ? WEB_PROMPT : ""), "buildSystem");
       const system = buildSystem();
       const msgs = [{ role: "system", content: system }];
       const recent = Math.max(0, Number(p.settings.historyTurns) || 0);
-      msgs.push(...recent ? this.history.slice(-recent * 2) : []);
+      msgs.push(...recent ? conv.history.slice(-recent * 2) : []);
       const blocks = [];
-      if (this.summary && this.summary.text) blocks.push(`Summary of our conversation before the last ${recent} exchanges:
-${this.summary.text}`);
-      const recalled = await this.recallTurns(question, recent);
+      if (conv.summary && conv.summary.text) blocks.push(`Summary of our conversation before the last ${recent} exchanges:
+${conv.summary.text}`);
+      const recalled = await orStopped(this.recallTurns(question, recent), signal);
       if (recalled.length) {
         blocks.push(`Earlier in this conversation (possibly relevant):
 
@@ -6047,6 +6463,7 @@ ${imageContext})`;
       }, "fit");
       status.setText(waitText);
       for (let round = 0; ; round++) {
+        throwIfStopped(signal);
         fit();
         answer = "";
         seg = a.body.createDiv({ cls: "vco-seg markdown-rendered" });
@@ -6057,7 +6474,7 @@ ${imageContext})`;
           queue.request(live());
         }, "onPiece");
         try {
-          res = await p.chat(msgs, onPiece, this.abort.signal, native ? tools : null);
+          res = await p.chat(msgs, onPiece, signal, native ? tools : null);
         } catch (err) {
           if (native && /does not support tools|tools? (are|is) not supported|tool[_ ]?(use|calling|choice)?.{0,40}not supported|unsupported.{0,20}tool/i.test(err.raw || err.message)) {
             native = false;
@@ -6065,7 +6482,7 @@ ${imageContext})`;
             p.noNativeTools.add(p.settings.chatModel);
             msgs[0] = { role: "system", content: buildSystem() };
             answer = "";
-            res = await p.chat(msgs, onPiece, this.abort.signal, null);
+            res = await p.chat(msgs, onPiece, signal, null);
           } else throw err;
         }
         answer = res.content;
@@ -6112,11 +6529,14 @@ ${imageContext})`;
         else msgs.push({ role: "assistant", content: noThink(res.content) });
         const actionsEl = a.body.createDiv({ cls: "vco-actions" });
         for (const call of calls) {
-          if (this.abort && this.abort.signal.aborted) throw Object.assign(new Error("stopped"), { name: "AbortError" });
+          throwIfStopped(signal);
           const name = call.function.name;
           const pendingEl = actionsEl.createDiv({ cls: "vco-action vco-action-read", text: `${name}\u2026` });
           this.scrollDown();
-          let { result, action, images: toolImages } = await this.tools.run(name, call.function.arguments, allowEdits);
+          let { result, action, images: toolImages } = await (isWriteTool(name) ? vt.run(name, call.function.arguments, allowEdits) : orStopped(vt.run(name, call.function.arguments, allowEdits), signal)).catch((e) => {
+            pendingEl.remove();
+            throw e;
+          });
           const failed = /^Error:/.test(result);
           p.logToolCall({ model: p.settings.chatModel, name, args: call.function.arguments, result, ok: !failed });
           const key = name + JSON.stringify(call.function.arguments);
@@ -6154,58 +6574,66 @@ ${result}`, images: toolImages });
       if (!finalParts.length && !actionLog.length) {
         a.body.createDiv({ cls: "vco-pending", text: "(no answer)" });
       }
-      this.tools.citations = null;
       const finalText = finalParts.join("\n\n");
       const used = this.usedSources(finalText, register, [...changedFiles].filter(Boolean), activeRelevant ? openWindow : null);
       if (used.any) this.renderSources(a.wrap, used);
       this.linkCitations(a.body, register);
-      this.history.push({ role: "user", content: histQuestion });
-      let histAnswer = finalText.replace(/\[(\d{1,3})\]/g, (m, n) => {
-        const src = register.get(Number(n));
-        return src ? `(${src.path || src.url})` : m;
-      });
+      conv.history.push({ role: "user", content: histQuestion });
+      let histAnswer = namedCitations(finalText, register);
       if (actionLog.length) histAnswer += `
 
 (Changes made: ${actionLog.join("; ")})`;
-      this.history.push({ role: "assistant", content: histAnswer.trim() || "(no answer)" });
-      this.updateSummary();
+      conv.history.push({ role: "assistant", content: histAnswer.trim() || "(no answer)" });
+      this.updateSummary(conv);
       await this.recordExchange(
         { role: "user", text: question, images: attached.length ? attached.map((x) => x.name) : void 0 },
-        { role: "assistant", text: finalText, sources: register.items.map(slimSource), cited: used.cited, guessed: used.guessed, read: used.read, changed: used.changed, openWindow: used.openWindow, actions: shownActions }
+        { role: "assistant", text: finalText, sources: register.items.map(slimSource), cited: used.cited, guessed: used.guessed, read: used.read, changed: used.changed, openWindow: used.openWindow, actions: shownActions },
+        conv
       );
+      const bar = this.answerBar(a.wrap);
+      if (finalText) this.answerButton(bar, "copy", "Copy", () => this.copyAnswer(finalText));
+      if (!actionLog.length) this.offerRetry(bar, turn);
     } catch (e) {
       status.remove();
-      if (e.name === "AbortError") {
+      const stopped = e.name === "AbortError" || signal.aborted;
+      if (stopped) {
         if (answer && seg) {
           const el = seg;
           const text = hideToolMarkup(answer);
           await queue.flush(() => ({ el, text, suffix: "\n\n*(stopped)*", final: true }));
         } else a.body.createDiv({ cls: "vco-pending", text: "(stopped)" });
-        if (finalParts.length || answer || actionLog.length) {
-          this.history.push({ role: "user", content: histQuestion });
-          this.history.push({ role: "assistant", content: (finalParts.join("\n\n") || answer) + (actionLog.length ? `
-
-(Changes made: ${actionLog.join("; ")})` : "") });
-          await this.recordExchange({ role: "user", text: question }, { role: "assistant", text: `${finalParts.join("\n\n") || answer}
-
-*(stopped)*`, actions: shownActions });
-        }
       } else {
         a.body.createDiv({ cls: "vco-error", text: `Error: ${e.message}` });
         console.error("[vault-chat]", e);
       }
+      const part = finalParts.join("\n\n") || (stopped ? answer : "");
+      if (actionLog.length || stopped && part) {
+        const why = stopped ? "(stopped)" : `(failed: ${e.message.split("\n")[0]})`;
+        conv.history.push({ role: "user", content: histQuestion });
+        conv.history.push({ role: "assistant", content: `${part || why}${actionLog.length ? `
+
+(Changes made: ${actionLog.join("; ")})` : ""}` });
+        await this.recordExchange({ role: "user", text: question }, { role: "assistant", text: `${part}
+
+*${why}*`.trim(), actions: shownActions }, conv);
+      }
+      const bar = this.answerBar(a.wrap);
+      if (part) this.answerButton(bar, "copy", "Copy", () => this.copyAnswer(part));
+      turn.failed = !part;
+      if (!actionLog.length) this.offerRetry(bar, turn);
     } finally {
-      this.tools.citations = null;
-      this.abort = null;
-      this.sendBtn.setText("Send");
+      if (this.abort === ctrl) {
+        this.abort = null;
+        this.sendBtn.setText("Send");
+      }
       this.scrollDown();
     }
   }
   /* ------------------------- conversation memory ------------------------- */
   /** Question/answer pair starting at history index i, as one text. */
-  pairText(i, maxAnswer = 1500) {
-    const q = String(this.history[i].content || "");
-    let ans = String((this.history[i + 1] || {}).content || "");
+  pairText(i, maxAnswer = 1500, conv = this.conv) {
+    const q = String(conv.history[i].content || "");
+    let ans = String((conv.history[i + 1] || {}).content || "");
     if (ans.length > maxAnswer) ans = ans.slice(0, maxAnswer) + "\u2026";
     return `Exchange #${i / 2 + 1}
 Me: ${q.length > 1500 ? q.slice(0, 1500) + "\u2026" : q}
@@ -6217,53 +6645,52 @@ You: ${ans}`;
    */
   async recallTurns(question, recent) {
     const p = this.plugin;
+    const conv = this.conv;
     const k = Math.max(0, Number(p.settings.memoryRecallTurns) || 0);
     if (!p.settings.memoryRecall || !k) return [];
     const starts = [];
-    for (let i = 0; i + 1 < this.history.length; i += 2) starts.push(i);
+    for (let i = 0; i + 1 < conv.history.length; i += 2) starts.push(i);
     const older = starts.slice(0, Math.max(0, starts.length - recent));
     if (!older.length) return [];
-    this.turnVecs = this.turnVecs || /* @__PURE__ */ new Map();
     const { doc, query } = embedPrefixes(p.settings.embedModel);
     let qv;
     try {
-      const todo = older.filter((i) => !this.turnVecs.has(i));
+      const todo = older.filter((i) => !conv.turnVecs.has(i));
       if (todo.length) {
-        const vecs = await p.embed(todo.map((i) => doc + this.pairText(i, 1200)));
-        todo.forEach((i, j) => this.turnVecs.set(i, vecs[j]));
+        const vecs = await p.embed(todo.map((i) => doc + this.pairText(i, 1200, conv)));
+        todo.forEach((i, j) => conv.turnVecs.set(i, vecs[j]));
       }
       qv = await p.embedQuery(query + question);
     } catch (e) {
       console.warn("[vault-chat] conversation memory skipped:", e.message);
       return [];
     }
-    const scored = older.map((i) => ({ i, s: dot(qv, this.turnVecs.get(i)) })).sort((x, y) => y.s - x.s);
+    const scored = older.map((i) => ({ i, s: dot(qv, conv.turnVecs.get(i)) })).sort((x, y) => y.s - x.s);
     const best = scored[0].s;
     const mid = scored.length >= 4 ? scored[Math.floor(scored.length / 2)].s + 0.04 : -Infinity;
     const keep = scored.filter((x) => x.s >= best - 0.08 && x.s >= mid).slice(0, k);
-    return keep.sort((x, y) => x.i - y.i).map((x) => ({ n: x.i / 2 + 1, text: this.pairText(x.i) }));
+    return keep.sort((x, y) => x.i - y.i).map((x) => ({ n: x.i / 2 + 1, text: this.pairText(x.i, 1500, conv) }));
   }
   /**
    * With "Running summary" on: once two or more exchanges have dropped out of the recent ones,
    * fold them into a short summary (one small model call, in the background).
    */
-  async updateSummary() {
+  async updateSummary(conv = this.conv) {
     const p = this.plugin;
     if (!p.settings.memorySummary || this.summarizing) return;
     const recent = Math.max(0, Number(p.settings.historyTurns) || 0);
-    const pairs = Math.floor(this.history.length / 2);
+    const pairs = Math.floor(conv.history.length / 2);
     const upTo = Math.max(0, pairs - recent);
-    const from = this.summary ? this.summary.upTo : 0;
+    const from = conv.summary ? conv.summary.upTo : 0;
     if (upTo - from < 2) return;
     this.summarizing = true;
-    const history = this.history;
     try {
       const exchanges = [];
-      for (let k = from; k < upTo; k++) exchanges.push(this.pairText(k * 2, 800));
-      const res = await p.chat([{ role: "user", content: MEMORY_SUMMARY_PROMPT(this.summary && this.summary.text, exchanges.join("\n\n")) }], () => {
+      for (let k = from; k < upTo; k++) exchanges.push(this.pairText(k * 2, 800, conv));
+      const res = await p.chat([{ role: "user", content: MEMORY_SUMMARY_PROMPT(conv.summary && conv.summary.text, exchanges.join("\n\n")) }], () => {
       }, void 0, null, { think: false });
       const text = String(res.content || "").replace(/<think>[\s\S]*?(<\/think>|$)/g, "").trim();
-      if (text && this.history === history) this.summary = { text: text.slice(0, 1500), upTo };
+      if (text && conv.history.length >= upTo * 2) conv.summary = { text: text.slice(0, 1500), upTo };
     } catch (e) {
       console.warn("[vault-chat] summary update failed:", e.message);
     } finally {
@@ -6278,26 +6705,31 @@ You: ${ans}`;
    */
   async research(question) {
     const p = this.plugin;
+    if (this.abort) return;
+    this.clearRetry();
+    const conv = this.conv;
+    conv.urls.addUserText(question);
     const u = this.addMessage("user");
     u.body.setText(question);
     const a = this.addMessage("assistant");
     a.body.removeClass("markdown-rendered");
     const status = a.body.createDiv({ cls: "vco-pending vco-live", text: "Planning the research\u2026" });
     this.scrollDown(true);
+    const turn = { conv, question, attached: [], research: true, els: [u.wrap, a.wrap], history: conv.history.length, transcript: conv.transcript.length, failed: true };
+    let ctrl = null;
     const begin = /* @__PURE__ */ __name(() => {
-      this.abort = new AbortController();
+      ctrl = new AbortController();
+      this.abort = ctrl;
       this.sendBtn.setText("Stop");
-      const signal = this.abort.signal;
-      const check = /* @__PURE__ */ __name(() => {
-        if (signal.aborted) throw Object.assign(new Error("stopped"), { name: "AbortError" });
-      }, "check");
+      const { signal } = ctrl;
+      const check = /* @__PURE__ */ __name(() => throwIfStopped(signal), "check");
       const ask2 = /* @__PURE__ */ __name(async (content, opts = {}, onPiece) => {
         check();
         const res = await p.chat([{ role: "user", content }], onPiece || (() => {
         }), opts.signal || signal, null, opts);
         return String(res.content || "").replace(/<think>[\s\S]*?(<\/think>|$)/g, "").trim();
       }, "ask");
-      return { ask: ask2, check };
+      return { ask: ask2, check, signal };
     }, "begin");
     const { ask } = begin();
     const max = Math.max(2, Math.min(8, Number(p.settings.researchQuestions) || 5));
@@ -6323,15 +6755,17 @@ You: ${ans}`;
       let plan = parseResearchPlan(planText, max);
       if (!plan.length) plan = [{ q: question, search: question }];
       status.remove();
-      this.abort = null;
-      this.sendBtn.setText("Send");
+      if (this.abort === ctrl) {
+        this.abort = null;
+        this.sendBtn.setText("Send");
+      }
       const choice = await this.showResearchPlan(a, question, plan);
       if (!choice) {
         a.body.createDiv({ cls: "vco-pending", text: "(research cancelled)" });
         return;
       }
       const run = begin();
-      await this.runResearch(a, question, choice, run.ask, run.check);
+      await this.runResearch(a, question, choice, run, conv);
     } catch (e) {
       status.remove();
       if (e.name === "AbortError") a.body.createDiv({ cls: "vco-pending", text: "(stopped)" });
@@ -6339,10 +6773,12 @@ You: ${ans}`;
         a.body.createDiv({ cls: "vco-error", text: `Error: ${e.message}` });
         console.error("[vault-chat] research", e);
       }
+      if (this.messagesEl.lastElementChild === a.wrap) this.offerRetry(this.answerBar(a.wrap), turn);
     } finally {
-      this.tools.citations = null;
-      this.abort = null;
-      this.sendBtn.setText("Send");
+      if (this.abort === ctrl) {
+        this.abort = null;
+        this.sendBtn.setText("Send");
+      }
       this.scrollDown();
     }
   }
@@ -6386,6 +6822,10 @@ You: ${ans}`;
         resolve(null);
       };
       start.onclick = () => {
+        if (this.abort) {
+          new import_obsidian7.Notice("Vault chat: another answer is still being written. Wait for it or press Stop first.");
+          return;
+        }
         const edited = parseResearchPlan(ta.value, 8);
         if (!edited.length) {
           new import_obsidian7.Notice("Vault chat: the plan has no sub-questions (one numbered line each).");
@@ -6404,10 +6844,11 @@ You: ${ans}`;
       };
     });
   }
-  async runResearch(a, question, { plan, web, vault }, ask, check) {
+  async runResearch(a, question, { plan, web, vault }, { ask, check, signal }, conv) {
     const p = this.plugin;
     const register = new SourceRegister();
-    this.tools.citations = null;
+    const vt = new VaultTools(p);
+    vt.signal = signal;
     const acts = a.body.createDiv({ cls: "vco-actions" });
     const status = a.body.createDiv({ cls: "vco-pending vco-live" });
     const step = /* @__PURE__ */ __name((text) => {
@@ -6430,7 +6871,7 @@ You: ${ans}`;
       }, "extract");
       if (vault) {
         step(`${tag} Searching your vault: ${sub2.q}`);
-        const hits = await p.search(sub2.q, vaultHits, { relevance: "balanced", perNote: 2 });
+        const hits = await orStopped(p.search(sub2.q, vaultHits, { relevance: "balanced", perNote: 2 }), signal);
         if (hits.length) {
           const blocks = hits.map((h) => {
             const n = register.add({ path: h.path, heading: h.heading, kind: h.kind, text: h.text, score: h.score, via: "researched" });
@@ -6447,8 +6888,9 @@ ${h.text}` };
         let results = [];
         let via = "";
         try {
-          ({ results, via } = await this.tools.searchWith(sub2.search, false));
+          ({ results, via } = await orStopped(vt.searchWith(sub2.search, false), signal));
         } catch (e) {
+          check();
           done(`${tag} Web search failed: ${e.message}`, "error");
         }
         results = results.filter((r) => /^https?:\/\//i.test(r.url) && !seenUrls.has(r.url));
@@ -6466,8 +6908,9 @@ ${h.text}` };
           step(`${tag} Reading ${host}\u2026`);
           let page;
           try {
-            page = await this.tools.fetchPage(r.url);
+            page = await orStopped(vt.fetchPage(r.url), signal);
           } catch (e) {
+            check();
             done(`${tag} Couldn't read ${host}: ${e.message}`, "error");
             continue;
           }
@@ -6522,12 +6965,12 @@ ${text}`);
     else if (mode === "full") report = await ask(prompt, {}, onPiece);
     else {
       sub = new AbortController();
-      const parent = this.abort && this.abort.signal;
-      if (parent) parent.addEventListener("abort", () => sub.abort(), { once: true });
+      const parent = signal;
+      parent.addEventListener("abort", () => sub.abort(), { once: true });
       try {
         report = await ask(prompt, { think: true, signal: sub.signal }, onPiece);
       } catch (e) {
-        if (!cut || parent && parent.aborted) throw e;
+        if (!cut || parent.aborted) throw e;
       }
       if (cut) {
         const notes = reasoning();
@@ -6553,22 +6996,19 @@ ${notes}`, { think: false }, (piece) => {
     const used = this.usedSources(report, register, [], null);
     if (used.any) this.renderSources(a.wrap, used);
     this.linkCitations(a.body, register);
-    this.history.push({ role: "user", content: `(Research request) ${question}` });
-    this.history.push({ role: "assistant", content: report.replace(/\[(\d{1,3})\]/g, (m, n) => {
-      const src = register.get(Number(n));
-      return src ? `(${src.path || src.url})` : m;
-    }) });
+    conv.urls.add(...register.items.map((x) => x.url));
+    conv.history.push({ role: "user", content: `(Research request) ${question}` });
+    conv.history.push({ role: "assistant", content: namedCitations(report, register) });
     await this.recordExchange(
       { role: "user", text: question, research: true },
-      { role: "assistant", text: report, sources: register.items.map(slimSource), cited: used.cited, guessed: used.guessed, read: used.read, changed: [] }
+      { role: "assistant", text: report, sources: register.items.map(slimSource), cited: used.cited, guessed: used.guessed, read: used.read, changed: [] },
+      conv
     );
-    const bar = a.wrap.createDiv({ cls: "vco-msg-footer" });
-    const save = bar.createEl("button", { cls: "clickable-icon vco-action-btn" });
-    try {
-      (0, import_obsidian7.setIcon)(save.createSpan({ cls: "vco-action-btn-icon" }), "save");
-    } catch (_) {
-    }
-    const saveText = save.createSpan({ cls: "vco-action-btn-text", text: "Save as note" });
+    const bar = this.answerBar(a.wrap);
+    this.answerButton(bar, "copy", "Copy", () => this.copyAnswer(report));
+    const save = this.answerButton(bar, "save", "Save as note", () => {
+    });
+    const saveText = save.querySelector(".vco-action-btn-text");
     save.onclick = async () => {
       save.disabled = true;
       try {
@@ -6597,7 +7037,7 @@ created: ${(/* @__PURE__ */ new Date()).toISOString().slice(0, 10)}
 question: ${JSON.stringify(question)}
 ---
 
-${report}
+${safeAnswerMarkdown(report, (u) => register.items.some((x) => x.url && urlKey(x.url) === urlKey(u)))}
 
 ## Sources
 ${lines.join("\n") || "(none cited)"}
@@ -6663,32 +7103,42 @@ ${lines.join("\n") || "(none cited)"}
       /* text */
     );
     const nodes = [];
-    while (walker.nextNode()) if (/\[\d{1,3}\]/.test(walker.currentNode.nodeValue) && !walker.currentNode.parentElement.closest("code, pre, a")) nodes.push(walker.currentNode);
+    const CITE = /\[\d{1,3}(?:\s*[,–-]\s*\d{1,3})*\]/g;
+    while (walker.nextNode()) if (walker.currentNode.nodeValue.search(CITE) >= 0 && !walker.currentNode.parentElement.closest("code, pre, a")) nodes.push(walker.currentNode);
     for (const t of nodes) {
       const frag = document.createDocumentFragment();
+      const link = /* @__PURE__ */ __name((label, n) => {
+        const src = register.get(n);
+        if (!src) {
+          frag.append(label);
+          return;
+        }
+        const a = document.createElement("a");
+        a.className = "vco-cite";
+        a.textContent = label;
+        a.title = this.sourceLabel(src);
+        a.onclick = (evt) => {
+          evt.preventDefault();
+          this.openSource(src, evt);
+        };
+        frag.append(a);
+      }, "link");
       let last = 0;
-      t.nodeValue.replace(/\[(\d{1,3})\]/g, (m, n, at) => {
-        const src = register.get(Number(n));
-        frag.append(t.nodeValue.slice(last, at));
-        if (src) {
-          const a = document.createElement("a");
-          a.className = "vco-cite";
-          a.textContent = m;
-          a.title = this.sourceLabel(src);
-          a.onclick = (evt) => {
-            evt.preventDefault();
-            this.openSource(src, evt);
-          };
-          frag.append(a);
-        } else frag.append(m);
-        last = at + m.length;
-        return m;
-      });
+      for (const m of t.nodeValue.matchAll(CITE)) {
+        frag.append(t.nodeValue.slice(last, m.index));
+        if (/^\[\d+\]$/.test(m[0])) link(m[0], Number(m[0].slice(1, -1)));
+        else for (const part of m[0].split(/(\d+)/)) {
+          if (/^\d+$/.test(part)) link(part, Number(part));
+          else frag.append(part);
+        }
+        last = m.index + m[0].length;
+      }
       frag.append(t.nodeValue.slice(last));
       t.replaceWith(frag);
     }
   }
   renderAction(container, action) {
+    const conv = this.conv;
     const icons = { read: "search", edit: "pencil", rejected: "x-circle", error: "alert-triangle" };
     const row = container.createDiv({ cls: `vco-action vco-action-${action.kind}` });
     const icon = row.createSpan({ cls: "vco-action-icon" });
@@ -6723,9 +7173,9 @@ ${lines.join("\n") || "(none cited)"}
           await action.undo();
           row.addClass("vco-undone");
           undo.querySelector(".vco-action-btn-text").setText("Undone");
-          this.history.push({ role: "user", content: `(I undid this change: ${action.label})` });
-          this.history.push({ role: "assistant", content: "Understood, that change was reverted." });
-          if (this.chatId) await this.recordExchange({ role: "note", text: `Undone: ${action.label}` }, null);
+          conv.history.push({ role: "user", content: `(I undid this change: ${action.label})` });
+          conv.history.push({ role: "assistant", content: "Understood, that change was reverted." });
+          if (conv.chatId) await this.recordExchange({ role: "note", text: `Undone: ${action.label}` }, null, conv);
         } catch (err) {
           undo.disabled = false;
           new import_obsidian7.Notice(`Undo failed: ${err.message}`);
@@ -6774,7 +7224,7 @@ var import_obsidian8 = require("obsidian");
 function textSetting(containerEl, p, name, desc, key, opts = {}) {
   return new import_obsidian8.Setting(containerEl).setName(name).setDesc(desc).addText((t) => {
     t.setValue(String(p.settings[key])).onChange(async (v) => {
-      p.settings[key] = opts.number ? Number(v) || DEFAULT_SETTINGS[key] : v.trim();
+      p.settings[key] = opts.number ? parseNumber(v, DEFAULT_SETTINGS[key], opts.min) : v.trim();
       await p.saveSettings();
     });
     if (opts.number) t.inputEl.type = "number";
@@ -7102,20 +7552,14 @@ var _VaultChatSettingTab = class _VaultChatSettingTab extends import_obsidian8.P
     const { containerEl } = this;
     const p = this.plugin;
     containerEl.empty();
-    const text = /* @__PURE__ */ __name((name, desc, key, opts = {}) => new import_obsidian8.Setting(containerEl).setName(name).setDesc(desc).addText((t) => {
-      t.setValue(String(p.settings[key])).onChange(async (v) => {
-        p.settings[key] = opts.number ? Number(v) || DEFAULT_SETTINGS[key] : v.trim();
-        await p.saveSettings();
-      });
-      if (opts.number) t.inputEl.type = "number";
-    }), "text");
+    const text = /* @__PURE__ */ __name((name, desc, key, opts = {}) => textSetting(containerEl, p, name, desc, key, opts), "text");
     this.renderProvidersSection(containerEl);
     this.renderModelsSection(containerEl);
     this.renderVisionSection(containerEl);
     containerEl.createEl("h3", { text: "Generation" });
     text("Temperature", "0 = focused, 1 = creative.", "temperature", { number: true });
-    text("Context window (num_ctx)", "Local Ollama models only (cloud models use their own): tokens the model may use per request. 32768 leaves room for the tools and plenty of notes; lower it if the model loads slowly or runs out of memory.", "numCtx", { number: true });
-    text("Keep model loaded (minutes)", "Ollama only. While the model stays loaded, the instructions and tools at the start of the prompt are reused from its cache instead of being processed again for every message. -1 = always.", "keepAliveMinutes", { number: true });
+    text("Context window (num_ctx)", "Local Ollama models only (cloud models use their own): tokens the model may use per request. 32768 leaves room for the tools and plenty of notes; lower it if the model loads slowly or runs out of memory.", "numCtx", { number: true, min: 512 });
+    text("Keep model loaded (minutes)", "Ollama only. While the model stays loaded, the instructions and tools at the start of the prompt are reused from its cache instead of being processed again for every message. -1 = always.", "keepAliveMinutes", { number: true, min: -1 });
     containerEl.createEl("h3", { text: "Retrieval" });
     new import_obsidian8.Setting(containerEl).setName("Only relevant excerpts").setDesc("Send only excerpts that clearly match the question, instead of always the top matches. The open window (and its images) is only sent when the question is about it. Strict sends the least.").addDropdown((d) => d.addOption("strict", "Strict").addOption("balanced", "Balanced").addOption("off", "Off (always the top matches)").setValue(p.settings.relevance || "balanced").onChange(async (v) => {
       p.settings.relevance = v;
@@ -7299,8 +7743,10 @@ var _VaultChatSettingTab = class _VaultChatSettingTab extends import_obsidian8.P
     new import_obsidian8.Setting(containerEl).setName("Excluded folders").setDesc("One per line (or comma separated). Notes in these folders are not indexed.").addTextArea((t) => {
       t.setPlaceholder("Templates\nArchive/Old").setValue(p.settings.excludedFolders).onChange(async (v) => {
         p.settings.excludedFolders = v;
+        p.flat = null;
         await p.saveSettings();
       });
+      t.inputEl.addEventListener("change", rerun);
       t.inputEl.rows = 3;
     });
     new import_obsidian8.Setting(containerEl).setName("Compact index").setDesc("Save vectors as 8-bit numbers: the saved index is about 4\xD7 smaller and loads faster, with practically the same search results. Applies the next time the index is saved.").addToggle((t) => t.setValue(p.settings.indexQuantize !== "f32").onChange(async (v) => {
@@ -7388,7 +7834,10 @@ var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian9.Plugin {
     });
     let path = (0, import_obsidian9.normalizePath)(`${folder}/${name}.md`);
     for (let i = 2; this.app.vault.getAbstractFileByPath(path); i++) path = (0, import_obsidian9.normalizePath)(`${folder}/${name} ${i}.md`);
-    return this.app.vault.create(path, chatToMarkdown(chat));
+    const known = new KnownUrls();
+    known.addTranscript(chat.transcript);
+    const transcript = (chat.transcript || []).map((m) => m.role === "assistant" ? Object.assign({}, m, { text: safeAnswerMarkdown(m.text, (u) => known.has(u)) }) : m);
+    return this.app.vault.create(path, chatToMarkdown(Object.assign({}, chat, { transcript })));
   }
   /* ------------------------------ setup ------------------------------ */
   isConfigured() {
@@ -8089,6 +8538,13 @@ ${text}`;
       if (this.index.embedModel !== this.settings.embedModel) {
         changed = true;
         full = true;
+      }
+      if (full) {
+        await this.embed(["ping"]);
+        reached = true;
+        this.checkStop();
+      }
+      if (this.index.embedModel !== this.settings.embedModel) {
         this.index = { version: INDEX_VERSION, embedModel: this.settings.embedModel, files: {}, imageDescs: this.index.imageDescs || {} };
       }
       if (full) this.index.files = {};
@@ -8116,7 +8572,7 @@ ${text}`;
         if (!quiet) new import_obsidian9.Notice("Vault chat: index is up to date.");
         return;
       }
-      await this.embed(["ping"]);
+      if (!reached) await this.embed(["ping"]);
       reached = true;
       this.retryDelay = 0;
       const n = { note: 0, canvas: 0, pdf: 0, image: 0 };
@@ -8176,7 +8632,7 @@ ${text}`;
         return;
       }
       console.error("[vault-chat] indexing failed", e);
-      try {
+      if (reached) try {
         await this.saveIndex();
       } catch (_) {
       }
@@ -8476,6 +8932,11 @@ Is Ollama running and is "${this.settings.embedModel}" pulled?`, 1e4);
       return saving;
     }, "maybeSave");
     const store = /* @__PURE__ */ __name((job) => {
+      if (!this.app.vault.getAbstractFileByPath(job.file.path)) {
+        done++;
+        doneW += (job.w || 0) - (job.credited || 0);
+        return;
+      }
       this.index.files[job.file.path] = {
         mtime: job.file.stat.mtime,
         kind: job.kind,
@@ -8634,6 +9095,7 @@ ${desc}`;
       if (this.index.files[f.path]) {
         delete this.index.files[f.path];
         this.flat = null;
+        this.saveIndexSoon();
         queue(null);
       }
     }));
@@ -8644,9 +9106,10 @@ ${desc}`;
         delete descs[oldPath];
       }
       if (this.index.files[oldPath]) {
-        this.index.files[f.path] = this.index.files[oldPath];
+        if (this.isIndexable(f)) this.index.files[f.path] = this.index.files[oldPath];
         delete this.index.files[oldPath];
         this.flat = null;
+        this.saveIndexSoon();
       }
       if (this.isIndexable(f)) queue(f.path);
     }));
@@ -8669,16 +9132,21 @@ ${desc}`;
     try {
       if (files.length) await this.indexFiles(files, () => {
       });
+      this.pendingRetry = 0;
       this.saveIndexSoon();
       this.setStatus(this.statusLine());
     } catch (e) {
       this.saveIndexSoon();
+      for (const f of files) this.pendingPaths.add(f.path);
       if (e.stopped) {
         this.setStatus(this.statusLine());
         return;
       }
       console.warn("[vault-chat] background update failed", e);
-      this.setStatus("Vault chat: update failed (Ollama?)");
+      this.pendingRetry = Math.min(10, (this.pendingRetry || 0.5) * 2);
+      this.setStatus(`Vault chat: update failed, model server not reachable? (retrying in ${this.pendingRetry} min)`);
+      if (this.pendingTimer) window.clearTimeout(this.pendingTimer);
+      this.pendingTimer = window.setTimeout(() => this.processPending(), this.pendingRetry * 6e4);
     } finally {
       this.flat = null;
       this.indexing = false;
@@ -8704,6 +9172,7 @@ ${desc}`;
       this.flatBuilt = Date.now();
       const flat = [];
       for (const [path, f] of Object.entries(this.index.files)) {
+        if (this.isExcluded(path)) continue;
         const hint = f.quick ? "\n(Only the name and properties are indexed so far. Use read_note for the contents.)" : "";
         f.chunks.forEach((c, idx) => flat.push({ path, idx, kind: f.kind || "note", heading: c.heading, text: (c.text === NAME_ONLY ? "" : c.text) + hint, vec: c.vec, chunk: c }));
       }
@@ -8815,17 +9284,22 @@ ${chunk.text === NAME_ONLY ? "" : chunk.text}`;
    * @param {{ relevance?: string, perNote?: number, filters?: any, onStatus?: (text: string) => void }} [opts]
    */
   async search(query, k, { relevance = "off", perNote = 0, filters = null, onStatus } = {}) {
-    const flat = this.getFlat();
     const empty = Object.assign([], { meta: { n: 0, bestByPath: /* @__PURE__ */ new Map(), z: /* @__PURE__ */ __name(() => 0, "z"), best: 0 } });
-    if (!flat.length) return empty;
     const s = this.settings;
-    const mask = this.filterMask(flat, filters);
-    if (mask && !mask.some((x) => x)) return empty;
+    if (!this.getFlat().length || this.index.embedModel !== s.embedModel) return empty;
+    if (filters) {
+      const m = this.filterMask(this.getFlat(), filters);
+      if (m && !m.some((x) => x)) return empty;
+    }
     const { query: qp } = embedPrefixes(s.embedModel);
     const qv = await this.embedQuery(qp + query);
-    const vec = scoreVectors(qv, this.flatVecs, mask);
     const kwWeight = s.keywordSearch === false ? 0 : Math.max(0, Math.min(2, Number(s.keywordWeight ?? 1)));
-    const kwIndex = kwWeight > 0 ? await this.keywordIndex() : null;
+    let kwIndex = kwWeight > 0 ? await this.keywordIndex() : null;
+    const flat = this.getFlat();
+    if (kwIndex && this.kwFor !== flat) kwIndex = null;
+    if (!flat.length) return empty;
+    const mask = this.filterMask(flat, filters);
+    const vec = scoreVectors(qv, this.flatVecs, mask);
     const kw = kwIndex ? kwIndex.score(query, mask) : null;
     const rerankOn = !!s.rerankModel;
     const pool = Math.max(k * (perNote > 0 ? 4 : 2), rerankOn ? Number(s.rerankCandidates) || 30 : 0, 20);

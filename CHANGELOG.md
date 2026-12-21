@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.29.1
+
+### Safer
+- **Web addresses are checked before the model opens them.** It can open addresses from your messages, search results and pages it already read. For any other address you're asked first, because an address made up by the model could carry text from your notes to a website. For the same reason, pictures from unknown addresses in an answer are shown as links, and HTML with attributes is shown as text.
+- The approval dialog no longer puts the focus on **Apply**, so pressing Enter while typing can't approve a change. Ctrl/Cmd+Enter approves.
+- Web pages at `localhost.` and at IPv4 addresses written as IPv6 count as local, and are not opened.
+
+### New
+- Under each answer: **Copy**. Under the newest: **Regenerate** and **Edit question** (not after an answer that changed the vault). A question that failed can be sent again with **Try again**.
+- **Apply all for this answer** in the approval dialog.
+
+### Fixed
+- **Stop** now also stops the remaining tool calls of an answer; before, edits that were already lined up still ran.
+- **Rebuild index** no longer throws away the index when the model server isn't reachable.
+- **Undo** leaves a note alone when it was changed again since, instead of discarding the later changes.
+- Search could return the wrong notes when the index changed while the question was being embedded.
+- "New chat" or opening a saved chat during an answer no longer mixes the stopped answer into the other chat.
+- A new chat no longer gets the title of the chat opened before it.
+- Changes made while the model server is down are indexed once it's back, without another edit or a restart.
+- Notes moved into an excluded folder, and folders you exclude in settings, disappear from search right away.
+- Number settings accept 0 (for example Temperature).
+- Citations like [1, 4] are clickable.
+
 ## 1.29.0
 
 - Ollama cloud models (such as `gpt-oss:120b-cloud`) are recognised as remote: marked 🌐 in the model lists, with the same warnings as other remote servers, and covered by "Allow remote embedding models". They keep their own context size: "Context window" is no longer sent for them, and long chats aren't trimmed to it.

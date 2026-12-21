@@ -135,6 +135,7 @@ Tick **Web search** in the chat panel (on by default) and the model can look thi
 - If **Pick again now** finds nothing, the settings show why for each instance (rate limited, refused, bot check, timeout). Being rate-limited usually clears within an hour.
 - Your search terms go to that service, and pages are fetched straight from their sites. Nothing from your vault is sent unless the model puts it in a search, so untick **Web search** for private topics.
 - `read_web_page` never opens addresses on your own computer or local network, so a web page can't steer the model into your router, NAS or server. Page text is marked as untrusted, and the model is told not to follow instructions in it.
+- The model can open web addresses from your messages, search results and pages it already read. For any other address (including ones in your notes) you're asked first: a malicious page could otherwise get the model to put text from your notes into an address. Pictures from unknown addresses in an answer are shown as links instead of being loaded.
 - Long pages are cut to fit the context window; the model can ask for the next part.
 - **PDFs online** are read too (also in Research mode), with the same reader as PDFs in your vault: text with page numbers, up to the PDF size limit in settings. Scanned PDFs without a text layer and password-protected ones get a clear message instead.
 - **Images:** `web_search` with `images: true` finds pictures, `read_web_page` lists the images on a page (with their captions, skipping logos and icons), and `view_web_image` downloads one so the model can look at it. A chat model that can see images gets the picture itself; otherwise your **Vision model** describes it. Without either, the image tool isn't offered. PNG, JPEG, WebP and GIF work, up to **Max image size**; the picture shows as a thumbnail in the chat (click to enlarge).
@@ -216,7 +217,7 @@ Canvas cards and groups can be given by id (the short ids `read_note` shows, lik
 ## Letting the model make changes
 Tick **Allow edits** in the chat panel (or in settings) to let the model use the tools for notes, folders, canvases and bases listed above.
 
-With **Ask before each edit** on (the default), every change opens a preview for you to Apply or Reject. Each applied change shows in the chat with an **Undo** button (and **Open** where there's a file). Undo leaves alone anything that was changed again afterwards. The model can't delete notes or folders.
+With **Ask before each edit** on (the default), every change opens a preview for you to Apply or Reject. **Apply all for this answer** accepts the rest of that answer's changes too. Each applied change shows in the chat with an **Undo** button (and **Open** where there's a file). Undo leaves alone anything that was changed again afterwards. The model can't delete notes or folders.
 
 Editing works best with a model that supports tool calling, e.g. `qwen3`, `llama3.1`, `mistral-nemo` or `qwen2.5`. Models without it can still use the tools: they're told to write the call as JSON, and the plugin runs it. Smaller models (under ~7B) often fumble edits; `qwen3:8b` or larger works noticeably better. Examples:
 - "Add 'buy milk' to the Shopping section of my Todo note"

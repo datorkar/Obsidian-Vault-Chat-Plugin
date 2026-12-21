@@ -34,6 +34,27 @@ export function citedNumbers(text) {
   return [...out];
 }
 
+/**
+ * Replace every citation in a text ([3], [1, 4], [2-3]) with fn(numbers); null keeps it as it is.
+ * @param {string} text
+ * @param {(numbers: number[]) => string | null} fn
+ */
+export function replaceCitations(text, fn) {
+  return String(text || '').replace(/\[\d{1,3}(?:\s*[,–-]\s*\d{1,3})*\]/g, (m) => fn(citedNumbers(m)) ?? m);
+}
+
+/**
+ * A number typed in settings: 0 counts, an empty or invalid field (or one below `min`) means the default.
+ * @param {string} text
+ * @param {number} fallback
+ * @param {number} [min]
+ */
+export function parseNumber(text, fallback, min = 0) {
+  const t = String(text ?? '').trim();
+  const n = Number(t);
+  return t === '' || !Number.isFinite(n) || n < min ? fallback : n;
+}
+
 export const STOPWORDS = new Set('about above after again against also among another because been before being below between both cannot could does doing down during each from further have having here into itself just more most must only other over same should some such than that their them then there these they this those through under until very what when where which while will with would your yours yourself the and for are but not you all any can had her was one our out has his how its may new now old see two way who did get let put say she too use'.split(' '));
 
 export function wordsOf(text) {

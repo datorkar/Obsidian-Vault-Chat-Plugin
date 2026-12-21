@@ -7,6 +7,7 @@ import { normalizeFilters } from './search.js';
 import { isLocalUrl, normalizeUrl, parseRef } from './providers.js';
 import { ToolArgError, countOccurrences, insertUnderHeading, lineDiff, normalizeToolArgs, toolSignature } from './tool-args.js';
 import { READ_TOOLS, TOOL_GROUPS, WEB_TOOLS, WRITE_TOOLS, toolDef } from './tool-defs.js';
+import { KnownUrls, linksInHtml, urlsInText } from './web-safety.js';
 import { WEB_UA, headerOf, htmlToText, imageTypeOf, pageImages, parseDuckDuckGo, withTimeout } from './web.js';
 
 export class VaultTools {
@@ -17,6 +18,12 @@ export class VaultTools {
     this.citations = undefined;
     /** @type {'chat' | 'vision' | false | undefined} How images can be looked at; set by the chat view. */
     this.canSeeImages = undefined;
+    /** Web addresses the model may open without asking; the chat view shares its conversation's. */
+    this.knownUrls = new KnownUrls();
+    /** @type {AbortSignal | null} Set by the chat view: after Stop, nothing is changed any more. */
+    this.signal = null;
+    /** "Apply all for this answer" was pressed (one VaultTools per answer). */
+    this.approveAll = false;
   }
 
   /** Tools offered to the model: reading tools always, write tools when edits are on and their group is enabled. */
@@ -80,9 +87,39 @@ export class VaultTools {
     await this.app.vault.createFolder(dir);
   }
 
+  /**
+   * Ask before a change (unless that's off). False when rejected or stopped.
+   * @param {string} title
+   * @param {string} path
+   * @param {any[] | null} diff
+   * @param {string} [note]
+   */
   async confirm(title, path, diff, note) {
-    if (!this.plugin.settings.confirmEdits) return true;
-    return new Promise((resolve) => new ConfirmEditModal(this.app, { title, path, diff, note }, resolve).open());
+    const stopped = () => !!(this.signal && this.signal.aborted);
+    if (stopped()) return false;
+    if (!this.plugin.settings.confirmEdits || this.approveAll) return true;
+    const ok = await new Promise((resolve) => new ConfirmEditModal(this.app, { title, path, diff, note, onApproveAll: () => { this.approveAll = true; } }, resolve).open());
+    return ok && !stopped();
+  }
+
+  /**
+   * May the model open this address? Yes when it's a known one; otherwise the user decides, because
+   * an address the model made up can carry text from the vault to whoever runs the server.
+   */
+  async allowUrl(u) {
+    if (this.knownUrls.has(u)) return true;
+    if (this.signal && this.signal.aborted) return false;
+    const ok = await new Promise((resolve) => new ConfirmEditModal(this.app, {
+      title: 'Open this web address?', path: u, diff: null, approveText: 'Open', rejectText: 'Don\'t open',
+      note: 'The model wants to open an address that isn\'t from your messages, the search results or a page it read. Check that it doesn\'t contain text from your notes: the website would receive it.',
+    }, resolve).open());
+    if (ok) this.knownUrls.add(u);
+    return ok;
+  }
+
+  urlRefused(u) {
+    let host = u; try { host = new URL(u).hostname; } catch (_) { /* keep */ }
+    return { result: 'The user didn\'t allow opening this address. Don\'t retry it; use web_search and open an address from its results.', action: { kind: 'rejected', label: `Not opened: ${host}` } };
   }
 
   /**
@@ -175,6 +212,7 @@ export class VaultTools {
     if (images === true || images === 'true') return this.imageSearch(q);
     let { results, via } = await this.searchWith(q, false);
     results = results.filter((r) => /^https?:\/\//i.test(r.url)).slice(0, 6);
+    this.knownUrls.add(...results.map((r) => r.url));
     if (!results.length) return { result: `No web results for "${q}".`, action: { kind: 'read', label: `Searched the web for “${q}”${via} (no results)` } };
     const num = (r) => (this.citations ? this.citations.add({ url: r.url, title: r.title, text: `${r.title}. ${r.snippet}`, via: 'web' }) : null);
     const text = results.map((r) => { const n = num(r); return `${n ? `[${n}]` : '-'} ${r.title}\n${r.url}${r.snippet ? '\n' + r.snippet : ''}`; }).join('\n\n');
@@ -232,6 +270,7 @@ export class VaultTools {
   async imageSearch(q) {
     let { results, via } = await this.searchWith(q, true);
     results = results.filter((r) => /^https?:\/\//i.test(r.image)).slice(0, 8);
+    this.knownUrls.add(...results.flatMap((r) => [r.image, r.page]));
     if (!results.length) return { result: `No images found for "${q}".`, action: { kind: 'read', label: `Searched the web for images of “${q}”${via} (none found)` } };
     const num = (r) => (this.citations ? this.citations.add({ url: r.page || r.image, title: r.title || r.image, text: r.title, via: 'web' }) : null);
     const text = results.map((r) => { const n = num(r); return `${n ? `[${n}]` : '-'} ${r.title}${r.size ? ` (${r.size})` : ''}\nimage: ${r.image}${r.page ? `\npage: ${r.page}` : ''}`; }).join('\n\n');
@@ -244,6 +283,7 @@ export class VaultTools {
     if (u.startsWith('//')) u = 'https:' + u;
     if (!/^https?:\/\//i.test(u)) throw new Error('Give the full https:// address of the image.');
     if (isLocalUrl(u)) throw new Error('view_web_image only opens public web addresses, not ones on this computer or the local network.');
+    if (!(await this.allowUrl(u))) return this.urlRefused(u);
     const res = await requestUrl({ url: u, headers: { 'User-Agent': WEB_UA, Accept: 'image/png,image/jpeg,image/webp,image/*;q=0.8' }, throw: false });
     if (res.status >= 400) throw new Error(`The image returned HTTP ${res.status}.`);
     const bytes = res.arrayBuffer;
@@ -272,13 +312,19 @@ export class VaultTools {
     return { result: `${tag}Image from ${u}, described by a vision model:\n${desc}`, action };
   }
 
-  /** A public web page as { u, title, text, html, type }. */
-  async fetchPage(url) {
+  /** The address of a public web page, checked and completed. */
+  pageUrl(url) {
     let u = String(url || '').trim().replace(/^<|>$/g, '');
     if (!u) throw new Error('"url" is required.');
     if (!/^[a-z]+:\/\//i.test(u)) u = 'https://' + u;
     if (!/^https?:\/\//i.test(u)) throw new Error('Only http(s) web addresses can be read.');
     if (isLocalUrl(u)) throw new Error('read_web_page only reads public web pages, not addresses on this computer or the local network.');
+    return u;
+  }
+
+  /** A public web page as { u, title, text, html, type }. */
+  async fetchPage(url) {
+    const u = this.pageUrl(url);
     const res = await withTimeout(requestUrl({ url: u, headers: { 'User-Agent': WEB_UA, Accept: 'text/html,text/plain,application/json;q=0.9,*/*;q=0.5' }, throw: false }), 30000, 'The page didn\'t load within 30 seconds.');
     if (res.status >= 400) throw new Error(`The page returned HTTP ${res.status}.`);
     const type = headerOf(res, 'content-type').toLowerCase();
@@ -312,7 +358,10 @@ export class VaultTools {
   }
 
   async readWebPage({ url, start }) {
-    const { u, title, text, html, type } = await this.fetchPage(url);
+    const asked = this.pageUrl(url);
+    if (!(await this.allowUrl(asked))) return this.urlRefused(asked);
+    const { u, title, text, html, type } = await this.fetchPage(asked);
+    this.knownUrls.add(...linksInHtml(html, u), ...urlsInText(text).slice(0, 2000));
     const res = { text: html };
     // Leave room for the rest of the conversation.
     const max = Math.min(40000, Math.max(4000, Math.round((Number(this.plugin.settings.numCtx) || 32768) * 0.25 * 3.5)));
@@ -320,6 +369,7 @@ export class VaultTools {
     const part = text.slice(from, from + max);
     const more = from + max < text.length ? `\n\n(Cut off at ${from + max} of ${text.length} characters. For more, call read_web_page with start: ${from + max}.)` : '';
     const pics = from === 0 && (!type || /html/.test(type)) && this.canSeeImages !== false ? pageImages(res.text, u) : [];
+    this.knownUrls.add(...pics.map((x) => x.src));
     const picText = pics.length ? `\n\nImages on the page (view_web_image to look at one):\n${pics.map((x) => `- ${x.src}${x.alt ? ` (${x.alt})` : ''}`).join('\n')}` : '';
     const n = this.citations ? this.citations.add({ url: u, title: title || u, text: part.slice(0, 2000), via: 'webpage' }) : null;
     let host = u; try { host = new URL(u).hostname; } catch (_) { /* keep */ }
@@ -385,7 +435,9 @@ export class VaultTools {
         kind: 'edit', label: `Created ${file.path}`, path: file.path,
         undo: async () => {
           const f = this.app.vault.getAbstractFileByPath(file.path);
-          if (f) await (this.app.fileManager.trashFile ? this.app.fileManager.trashFile(f) : this.app.vault.trash(f, true));
+          if (!(f instanceof TFile)) throw new Error(`${file.path} no longer exists.`);
+          if ((await this.app.vault.read(f)) !== text) throw new Error(`${f.path} was changed since, so it was kept.`);
+          await (this.app.fileManager.trashFile ? this.app.fileManager.trashFile(f) : this.app.vault.trash(f, true));
         },
       },
     };
@@ -405,7 +457,9 @@ export class VaultTools {
         kind: 'edit', label: label.replace(/^\w+/, (w) => ({ Edit: 'Edited', Append: 'Appended to', Rewrite: 'Rewrote' }[w] || w)), path: file.path,
         undo: async () => {
           const f = this.app.vault.getAbstractFileByPath(file.path);
-          if (f instanceof TFile) await this.app.vault.modify(f, before);
+          if (!(f instanceof TFile)) throw new Error(`${file.path} no longer exists.`);
+          if ((await this.app.vault.read(f)) !== next) throw new Error(`${f.path} was changed again since, so it was left as it is.`);
+          await this.app.vault.modify(f, before);
         },
       },
     };
@@ -723,10 +777,7 @@ export class VaultTools {
     const p = this.cleanFolder(path);
     if (this.app.vault.getAbstractFileByPath(p)) throw new Error(`"${p}" already exists.`);
     const label = `Create folder ${p}`;
-    if (this.plugin.settings.confirmEdits) {
-      const ok = await new Promise((resolve) => new ConfirmEditModal(this.app, { title: 'Create folder', path: p + '/', diff: null, note: null }, resolve).open());
-      if (!ok) return this.rejected(label);
-    }
+    if (!(await this.confirm('Create folder', p + '/', null))) return this.rejected(label);
     const made = await this.makeFolders(p);
     return {
       result: `Created folder ${p}.`,
@@ -753,14 +804,8 @@ export class VaultTools {
     if (to.startsWith(from + '/')) throw new Error('A folder can\'t be moved into itself.');
     if (this.app.vault.getAbstractFileByPath(to)) throw new Error(`"${to}" already exists.`);
     const label = `Move folder ${from} → ${to}`;
-    if (this.plugin.settings.confirmEdits) {
-      const count = (folder.children || []).length;
-      const ok = await new Promise((resolve) => new ConfirmEditModal(this.app, {
-        title: 'Move folder', path: `${from}/  →  ${to}/`, diff: null,
-        note: `The folder and everything in it (${count} item${count === 1 ? '' : 's'} at the top level) move. Links are updated.`,
-      }, resolve).open());
-      if (!ok) return this.rejected(label);
-    }
+    const count = (folder.children || []).length;
+    if (!(await this.confirm('Move folder', `${from}/  →  ${to}/`, null, `The folder and everything in it (${count} item${count === 1 ? '' : 's'} at the top level) move. Links are updated.`))) return this.rejected(label);
     const parent = to.split('/').slice(0, -1).join('/');
     if (parent) await this.makeFolders(parent);
     await this.app.fileManager.renameFile(folder, to);
@@ -1092,12 +1137,7 @@ export class VaultTools {
     if (to === f.path) return { result: 'Same path, nothing to do.', action: { kind: 'read', label: 'No move needed' } };
     if (this.app.vault.getAbstractFileByPath(to)) throw new Error(`"${to}" already exists.`);
     const from = f.path;
-    if (this.plugin.settings.confirmEdits) {
-      const ok = await new Promise((resolve) => new ConfirmEditModal(this.app, {
-        title: 'Move note', path: `${from}  →  ${to}`, diff: null, note: 'Links to this note will be updated.',
-      }, resolve).open());
-      if (!ok) return this.rejected(`Move ${from}`);
-    }
+    if (!(await this.confirm('Move note', `${from}  →  ${to}`, null, 'Links to this note will be updated.'))) return this.rejected(`Move ${from}`);
     await this.ensureFolder(to);
     await this.app.fileManager.renameFile(f, to);
     return {

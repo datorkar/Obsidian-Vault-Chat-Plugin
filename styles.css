@@ -156,11 +156,11 @@ details.vco-thinking > summary:hover { color: var(--text-muted); }
 .vco-action-btn-icon svg, .vco-icon-btn svg { width: 14px; height: 14px; }
 .vco-icon-btn svg { width: 16px; height: 16px; }
 .vco-undone .vco-action-label { text-decoration: line-through; color: var(--text-faint); }
-.vco-msg-footer { display: flex; justify-content: flex-end; margin-top: 4px; }
+.vco-msg-footer { display: flex; flex-wrap: wrap; gap: 2px; justify-content: flex-end; margin-top: 4px; }
 
 /* ---- approval dialog ---- */
 .vco-modal { width: min(820px, 92vw); }
-.vco-modal-path { font-family: var(--font-monospace); font-size: var(--font-ui-small); color: var(--text-muted); margin-bottom: 6px; }
+.vco-modal-path { overflow-wrap: anywhere; max-height: 30vh; overflow-y: auto; font-family: var(--font-monospace); font-size: var(--font-ui-small); color: var(--text-muted); margin-bottom: 6px; }
 .vco-modal-note { font-size: var(--font-ui-small); color: var(--text-warning); margin-bottom: 6px; }
 .vco-diff {
   font-family: var(--font-monospace);
