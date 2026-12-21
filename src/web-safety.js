@@ -58,7 +58,36 @@ export class KnownUrls {
   has(url) { const k = urlKey(url); return !!k && this.keys.has(k); }
 }
 
-const PLAIN_TAG = /^<\/?(?!(?:style|script|link|iframe|object|embed|svg|math)\b)[a-z][a-z0-9]*\s*\/?>/i;
+/**
+ * Code block languages that are only shown (highlighted), or drawn by Obsidian or Dataview without
+ * running code. Any other name may belong to a plugin that runs the block (dataviewjs, js-engine,
+ * tasks …), so a list of the bad ones would never be complete.
+ */
+const SAFE_LANGS = new Set(('text txt plain plaintext console output log md markdown mermaid math latex tex query base dataview csv diff patch ' +
+  'js javascript mjs cjs jsx ts typescript tsx json json5 jsonc html xml svg css scss sass less vue svelte graphql http regex ' +
+  'c h cpp c++ cc hpp cs csharp c# fsharp vb java kotlin scala groovy swift objc objectivec objective-c go rust zig d dart ' +
+  'hlsl glsl wgsl metal shaderlab cg usf ush opencl cuda verse blueprint gdscript ' +
+  'python py python3 ruby rb php perl lua r julia matlab haskell elixir erlang clojure lisp scheme ocaml fortran pascal delphi asm nasm wasm solidity ' +
+  'sh bash zsh fish shell shellscript powershell ps1 bat batch cmd dos sql mysql pgsql plsql sqlite prolog tcl vim awk sed ' +
+  'yaml yml toml ini cfg conf properties env dockerfile docker makefile make cmake gradle nginx apache terraform hcl nix proto protobuf git gitignore').split(' '));
+
+/** What may stand before a code fence on its line: quotes, list markers, a footnote's label. */
+const CONTAINERS = /^(?:[\s>]|[-*+](?=\s)|\d{1,9}[.)](?=\s)|\[\^[^\]]+\]:)*/;
+
+/** A line that may open a code block, with a language that's certain not to run. */
+function safeFence(line) {
+  const lead = CONTAINERS.exec(line)[0];
+  const m = /^(`{3,}(?=[^`]*$)|~{3,})(\s*)(\S+)/.exec(line.slice(lead.length));
+  if (!m) return line;
+  const name = m[3].split(/[:,{(=]/)[0].toLowerCase();
+  if (SAFE_LANGS.has(name)) return line;
+  return `${lead}${m[1]}${name === 'dataviewjs' ? 'js' : 'text'}`;
+}
+
+/** Dataview runs code that starts with "$="; an invisible character in between stops that. */
+const INLINE_JS = /(^(?:[\s>]|[-*+](?=\s)|\d{1,9}[.)](?=\s))*|`[\s>]*)\$=/gm;
+
+const PLAIN_TAG = /^<\/?(?!(?:code|pre|style|script|link|iframe|object|embed|svg|math)\b)[a-z][a-z0-9]*\s*\/?>/i;
 /** Tags that are fine inside a line and can't hold the text of later paragraphs. */
 const INLINE_TAG = /^<\/?(?:br|hr|b|i|u|s|em|strong|sub|sup|kbd|mark|small|del|ins)\b/i;
 const AUTOLINK = /^<(?:https?:\/\/|mailto:)[^\s<>]*>/i;
@@ -74,14 +103,15 @@ function imageAllowed(src, isKnown) {
 
 /**
  * A model's answer with nothing in it that loads from an unknown address when it's shown: such
- * pictures become links, and HTML tags with attributes (src, style …) show as text. Code stays as
+ * pictures become links, and HTML tags with attributes (src, style …) show as text. Nor anything
+ * that runs: blocks another plugin might run are shown as ordinary code. Otherwise code stays as
  * it is wherever it certainly is code.
  * @param {string} md
  * @param {(url: string) => boolean} isKnown
  */
 export function safeAnswerMarkdown(md, isKnown) {
   const text = String(md || '');
-  if (!/!\[|<[a-z/!?]/i.test(text)) return text;
+  if (!/!\[|<[a-z/!?]|`{3}|~{3}|\$=/i.test(text)) return text;
   let fence = null;
   // Backticks only make code when nothing else holds them: not inside HTML, math or comments (from
   // there on nothing counts as code), and not after an unclosed backtick or an inline tag (until
@@ -112,6 +142,7 @@ export function safeAnswerMarkdown(md, isKnown) {
       if (ch === '<' && /^<[a-z/!?]/i.test(rest)) {
         const ok = PLAIN_TAG.exec(rest) || AUTOLINK.exec(rest);
         if (ok) { if (PLAIN_TAG.test(rest)) { spansOk = false; if (!INLINE_TAG.test(rest)) codeOk = false; } out += ok[0]; i += ok[0].length; continue; }
+        if (/^<\/?(?:code|pre)\b/i.test(rest)) codeOk = false; // shown as text, but don't rely on it
         out += '&lt;'; i += 1; continue;
       }
       out += ch; i += 1;
@@ -126,8 +157,8 @@ export function safeAnswerMarkdown(md, isKnown) {
     }
     if (!line.trim()) { spansOk = true; return line; }
     const f = codeOk && spansOk && (/^(`{3,})[^`]*$/.exec(line) || /^(~{3,})/.exec(line));
-    if (f) { fence = f[1]; return line; }
+    if (f) { fence = f[1]; return safeFence(line); }
     if (/%%|\$\$/.test(line)) codeOk = false;
-    return cleanLine(line);
-  }).join('\n');
+    return safeFence(cleanLine(line));
+  }).join('\n').replace(INLINE_JS, '$1$\u200b=');
 }

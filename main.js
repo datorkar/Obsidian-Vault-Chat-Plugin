@@ -4036,7 +4036,19 @@ var _KnownUrls = class _KnownUrls {
 };
 __name(_KnownUrls, "KnownUrls");
 var KnownUrls = _KnownUrls;
-var PLAIN_TAG = /^<\/?(?!(?:style|script|link|iframe|object|embed|svg|math)\b)[a-z][a-z0-9]*\s*\/?>/i;
+var SAFE_LANGS = new Set("text txt plain plaintext console output log md markdown mermaid math latex tex query base dataview csv diff patch js javascript mjs cjs jsx ts typescript tsx json json5 jsonc html xml svg css scss sass less vue svelte graphql http regex c h cpp c++ cc hpp cs csharp c# fsharp vb java kotlin scala groovy swift objc objectivec objective-c go rust zig d dart hlsl glsl wgsl metal shaderlab cg usf ush opencl cuda verse blueprint gdscript python py python3 ruby rb php perl lua r julia matlab haskell elixir erlang clojure lisp scheme ocaml fortran pascal delphi asm nasm wasm solidity sh bash zsh fish shell shellscript powershell ps1 bat batch cmd dos sql mysql pgsql plsql sqlite prolog tcl vim awk sed yaml yml toml ini cfg conf properties env dockerfile docker makefile make cmake gradle nginx apache terraform hcl nix proto protobuf git gitignore".split(" "));
+var CONTAINERS = /^(?:[\s>]|[-*+](?=\s)|\d{1,9}[.)](?=\s)|\[\^[^\]]+\]:)*/;
+function safeFence(line) {
+  const lead = CONTAINERS.exec(line)[0];
+  const m = /^(`{3,}(?=[^`]*$)|~{3,})(\s*)(\S+)/.exec(line.slice(lead.length));
+  if (!m) return line;
+  const name = m[3].split(/[:,{(=]/)[0].toLowerCase();
+  if (SAFE_LANGS.has(name)) return line;
+  return `${lead}${m[1]}${name === "dataviewjs" ? "js" : "text"}`;
+}
+__name(safeFence, "safeFence");
+var INLINE_JS = /(^(?:[\s>]|[-*+](?=\s)|\d{1,9}[.)](?=\s))*|`[\s>]*)\$=/gm;
+var PLAIN_TAG = /^<\/?(?!(?:code|pre|style|script|link|iframe|object|embed|svg|math)\b)[a-z][a-z0-9]*\s*\/?>/i;
 var INLINE_TAG = /^<\/?(?:br|hr|b|i|u|s|em|strong|sub|sup|kbd|mark|small|del|ins)\b/i;
 var AUTOLINK = /^<(?:https?:\/\/|mailto:)[^\s<>]*>/i;
 var CLEAN_IMAGE = /^!\[([^[\]\\]*)\]\(\s*<?([^\s<>()\\]+)>?(?:\s+"[^"\\]*")?\s*\)/;
@@ -4049,7 +4061,7 @@ function imageAllowed(src, isKnown) {
 __name(imageAllowed, "imageAllowed");
 function safeAnswerMarkdown(md, isKnown) {
   const text = String(md || "");
-  if (!/!\[|<[a-z/!?]/i.test(text)) return text;
+  if (!/!\[|<[a-z/!?]|`{3}|~{3}|\$=/i.test(text)) return text;
   let fence = null;
   let codeOk = true;
   let spansOk = true;
@@ -4112,6 +4124,7 @@ function safeAnswerMarkdown(md, isKnown) {
           i += ok[0].length;
           continue;
         }
+        if (/^<\/?(?:code|pre)\b/i.test(rest)) codeOk = false;
         out += "&lt;";
         i += 1;
         continue;
@@ -4134,11 +4147,11 @@ function safeAnswerMarkdown(md, isKnown) {
     const f = codeOk && spansOk && (/^(`{3,})[^`]*$/.exec(line) || /^(~{3,})/.exec(line));
     if (f) {
       fence = f[1];
-      return line;
+      return safeFence(line);
     }
     if (/%%|\$\$/.test(line)) codeOk = false;
-    return cleanLine(line);
-  }).join("\n");
+    return safeFence(cleanLine(line));
+  }).join("\n").replace(INLINE_JS, "$1$\u200B=");
 }
 __name(safeAnswerMarkdown, "safeAnswerMarkdown");
 

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Safer
+- Code in an answer is only shown, never run. Blocks that another plugin might run (such as `dataviewjs`, `tasks` or `js-engine`) and Dataview's inline `$=` code appear as ordinary code, in the chat and in notes saved from it.
+
 ### Faster
 - **The index is saved in small parts** (in the plugin's `index/` folder). Only parts with changed notes are written, so saving after an edit takes milliseconds instead of rewriting everything, and a crash while saving can't damage what was saved before. Your current index is converted on the first start, without embedding anything again. If you go back to an older version, it builds its index anew.
 - **A quarter of the memory for vectors**: they stay 8-bit numbers in memory too (setting **Compact index**, on by default).

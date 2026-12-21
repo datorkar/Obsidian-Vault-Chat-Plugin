@@ -48,3 +48,23 @@ test('number settings accept 0; empty, invalid and too small fall back', () => {
 test('grouped citations are replaced as one', () => {
   assert.equal(replaceCitations('a [1, 3] b [2-3] c [9]', (n) => (n[0] === 9 ? null : `(${n.join('+')})`)), 'a (1+3) b (2+3) c [9]');
 });
+
+test('answers: code that another plugin would run is only shown', () => {
+  const clean = (md) => safeAnswerMarkdown(md, () => false);
+  assert.equal(clean('```dataviewjs\ndv.pages()\n```'), '```js\ndv.pages()\n```');
+  const open = /^(?:[\s>]|[-*+] |\d+[.)] |\[\^1\]:)*[`~]{3,}[ \t]*([^\s`]+)/gm;
+  for (const md of [
+    '```dataviewjs\nx\n```', '~~~dataviewjs\nx\n~~~', '~~~ dataviewjs `\nx\n~~~', '````  DataviewJS a b\nx\n````', '> ```dataviewjs\n> x\n> ```', '> [!note]\n> > ```dataviewjs\n> > x',
+    '- ```dataviewjs\n  x\n  ```', '1. a\n\n    ```dataviewjs\n    x\n    ```', '- > ```js-engine\n', '[^1]: ```dataviewjs\n    x', '\t```tasks\nx', '```dataview&#106;s\nx\n```', '```dataview\\js\nx\n```',
+    '<div>\n```dataviewjs\nx\n```', '$$\n```dataviewjs\nx\n```', '```\na\n```\n```dataviewjs\nx\n```', '`\n```dataviewjs\nx\n```', '```dataviewjs:x\nx',
+  ]) {
+    const langs = [...clean(md).matchAll(open)].map((m) => m[1]);
+    assert.ok(langs.length && langs.every((l) => l === 'js' || l === 'text'), JSON.stringify(clean(md)));
+  }
+  for (const md of ['`$= dv.x`', '``  $= x``', '`\n$= x`', '> `\n> $= x`', '```\n$= x\n```', 'a\n\n    $= x', '-     $= x', '$ `$= x`', '<code>$= x</code>', '<code>&#36;= x</code>']) {
+    assert.ok(!/(^|`|<code>)[\s>-]*(\$|&#36;)=/m.test(clean(md)), JSON.stringify(clean(md)));
+  }
+  // The rest stays exactly as it is.
+  for (const md of ['```cpp\nint a;\n```', '```hlsl\nfloat4 a;\n```', '```js {1,2}\nx\n```', '```mermaid\ngraph TD\n```', '```\nplain\n```', '```dataview\nLIST\n```', 'use ```foo bar``` here',
+    '````md\n```dataviewjs\nx\n```\n````', 'cost is $5 = five', 'x $a=b$ y', '~~gone~~']) assert.equal(clean(md), md);
+});
