@@ -24,7 +24,7 @@ async function setup() {
   const plugin = new VaultChatPlugin(app, { id: 'vault-chat-ollama', dir: '.obsidian/plugins/vault-chat-ollama' });
   await plugin.loadSettings();
   plugin.chats = new (await import('../src/chats.js')).ChatStore(plugin);
-  plugin.index = { version: 2, embedModel: '', files: {}, imageDescs: {} };
+  plugin.index = { version: 3, embedModel: '', files: {}, imageDescs: {} };
   plugin.isConfigured = () => true;
   plugin.supportsThinking = async () => false;
   const view = new ChatView({ app }, plugin);

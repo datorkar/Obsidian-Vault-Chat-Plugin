@@ -4,6 +4,7 @@
 //   npm run bench                         # real embeddings from Ollama (nomic-embed-text)
 //   npm run bench -- --model bge-m3       # another embedding model
 //   npm run bench -- --fake               # no Ollama: hashed bag-of-words "embeddings" (smoke test)
+//   npm run bench -- --exact              # 32-bit vectors instead of 8-bit ones
 //   OLLAMA_URL=http://host:11434 npm run bench
 //
 // Metrics (per configuration):
@@ -72,10 +73,11 @@ async function embed(texts) {
 const app = fakeApp({ files: Object.fromEntries(Object.entries(files).map(([p, f]) => [p, { content: f.content, mtime: f.mtime, frontmatter: f.frontmatter, tags: (Array.isArray(f.frontmatter.tags) ? f.frontmatter.tags : []).map((t) => '#' + t) }])), links });
 const plugin = new VaultChatPlugin(app, { id: 'vault-chat-ollama', dir: '.bench' });
 await plugin.loadSettings();
+if (args.includes('--exact')) plugin.settings.indexQuantize = 'f32';
 plugin.settings.embedModel = fake ? 'fake' : model;
 plugin.statusEl = { setText() {} };
 plugin.embed = embed;
-plugin.index = { version: 2, embedModel: plugin.settings.embedModel, files: {}, imageDescs: {} };
+plugin.index = { version: 3, embedModel: plugin.settings.embedModel, files: {}, imageDescs: {} };
 
 // Index like VaultChatPlugin.indexFiles: properties chunk + Markdown chunks, embedded with the file title.
 const { doc } = embedPrefixes(plugin.settings.embedModel);
@@ -85,7 +87,7 @@ for (const [path, f] of Object.entries(files)) {
   const props = propertiesChunk(f.content);
   if (props) chunks.unshift(props);
   const vecs = await embed(chunks.map((c) => embedTextFor(doc, 'note', path.split('/').pop().replace(/\.md$/, ''), c)));
-  plugin.index.files[path] = { mtime: f.mtime, kind: 'note', chunks: chunks.map((c, i) => ({ heading: c.heading, text: c.text, vec: vecs[i] })) };
+  plugin.index.files[path] = { mtime: f.mtime, kind: 'note', chunks: chunks.map((c, i) => ({ heading: c.heading, text: c.text, vec: plugin.packVec(vecs[i]) })) };
 }
 const nChunks = Object.values(plugin.index.files).reduce((n, f) => n + f.chunks.length, 0);
 console.log(`${Object.keys(files).length} notes, ${nChunks} chunks, ${questions.length} questions · embeddings: ${fake ? 'fake (hashed words)' : `${model} @ ${ollama}`} · indexed in ${Date.now() - t0} ms\n`);

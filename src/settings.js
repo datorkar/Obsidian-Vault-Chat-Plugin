@@ -497,7 +497,7 @@ export class VaultChatSettingTab extends PluginSettingTab {
         t.inputEl.rows = 3;
       });
     new Setting(containerEl).setName('Compact index')
-      .setDesc('Save vectors as 8-bit numbers: the saved index is about 4× smaller and loads faster, with practically the same search results. Applies the next time the index is saved.')
+      .setDesc('Keep vectors as 8-bit numbers: a quarter of the memory and disk space, with practically the same search results. Turning it off needs an index rebuild to get exact vectors back.')
       .addToggle((t) => t.setValue(p.settings.indexQuantize !== 'f32').onChange(async (v) => { p.settings.indexQuantize = v ? 'int8' : 'f32'; await p.saveSettings(); }));
     new Setting(containerEl).setName('Keep index up to date automatically').setDesc('Index changes on startup and as you edit.')
       .addToggle((t) => t.setValue(p.settings.autoIndex).onChange(async (v) => { p.settings.autoIndex = v; await p.saveSettings(); }));

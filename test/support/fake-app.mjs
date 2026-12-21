@@ -15,6 +15,7 @@ export function fakeApp({ files = {}, links = {} } = {}) {
         write: async (p, d) => { store.set(p, d); },
         readBinary: async (p) => { const b = store.get(p); return b.slice(0); },
         writeBinary: async (p, d) => { store.set(p, d.slice(0)); },
+        list: async (d) => ({ files: [...store.keys()].filter((p) => p.startsWith(d + '/') && !p.slice(d.length + 1).includes('/')), folders: [] }),
         mkdir: async (p) => { store.set(p, '<dir>'); },
         remove: async (p) => { store.delete(p); },
       },

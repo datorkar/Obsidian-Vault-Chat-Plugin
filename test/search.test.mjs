@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   tokenize, stem, Bm25Index, scoreVectors, topK, scoreStats, rrf, linkNeighbors, parseDateFilter,
-  normalizeFilters, matchesFilters, fuseRankings, encodeVectors, decodeVectors,
+  normalizeFilters, matchesFilters, fuseRankings,
 } from '../src/search.js';
 import { normalizeVec } from '../src/indexing.js';
 
@@ -128,29 +128,6 @@ test('fuseRankings: link boost lifts linked files', () => {
 /** Deterministic pseudo-random numbers, so tests don't flake. */
 function rng(seed) { let s = seed >>> 0; return () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296); }
 
-test('vector storage round trip (f32 exact, int8 close)', () => {
-  const rand = rng(1234);
-  const vecs = Array.from({ length: 50 }, () => normalizeVec(Array.from({ length: 64 }, () => rand() - 0.5)));
-  const f = decodeVectors(encodeVectors(vecs, 64, 'f32', 42));
-  assert.equal(f.token, 42);
-  assert.equal(f.quant, 'f32');
-  assert.deepEqual([...f.rows[7]], [...vecs[7]]);
-  const q = decodeVectors(encodeVectors(vecs, 64, 'int8', 7));
-  assert.equal(q.rows.length, 50);
-  for (let r = 0; r < 50; r++) {
-    let d = 0; for (let i = 0; i < 64; i++) d += q.rows[r][i] * vecs[r][i];
-    assert.ok(d > 0.999, `row ${r} cosine ${d}`);
-  }
-  // ranking is essentially preserved (near-ties may swap)
-  const query = vecs[3];
-  const exact = topK(scoreVectors(query, vecs), 5);
-  const quant = topK(scoreVectors(query, q.rows), 5);
-  assert.equal(quant[0], exact[0]);
-  assert.ok(quant.filter((i) => exact.includes(i)).length >= 4);
-  assert.throws(() => decodeVectors(new ArrayBuffer(4)), /truncated/);
-  assert.throws(() => decodeVectors(new ArrayBuffer(64)), /unknown format/);
-});
-
 test('parseInlineFilters pulls filters out of a message', async () => {
   const { parseInlineFilters } = await import('../src/search.js');
   const r = parseInlineFilters('pricing decisions folder:"Work/Clients" tag:#acme after:30d kind:pdfs');
@@ -168,7 +145,7 @@ test('Bm25Index: incremental updates score like a fresh build', async () => {
   const text = () => Array.from({ length: 30 }, () => words[Math.floor(rand() * words.length)]).join(' ');
   let docs = Array.from({ length: 3000 }, (_, i) => ({ id: i, text: text() }));
   const ix = new Bm25Index();
-  await ix.sync(docs, (d) => d.text, { yieldFn: () => Promise.resolve(), slice: 500 });
+  await ix.sync(docs, (d) => d.text, { rest: async () => true });
   // Remove 1500 documents (forces a compaction), change 10, add 5.
   docs = docs.filter((d) => d.id % 2 === 0);
   for (let i = 0; i < 10; i++) docs[i * 7] = { id: `c${i}`, text: text() };
@@ -188,7 +165,7 @@ test('Bm25Index.sync stops early when stale', async () => {
   const docs = Array.from({ length: 50 }, (_, i) => ({ id: i, text: 'word ' + i }));
   const ix = new Bm25Index();
   let calls = 0;
-  const ok = await ix.sync(docs, (d) => d.text, { yieldFn: async () => { calls++; }, slice: 10, isStale: () => calls >= 2 });
+  const ok = await ix.sync(docs, (d) => d.text, { rest: async () => ++calls % 10 === 0, isStale: () => calls >= 20 });
   assert.equal(ok, false);
   assert.ok(ix.n >= 20 && ix.n < 50);
   assert.equal(await ix.sync(docs, (d) => d.text), true, 'a later sync finishes from there');

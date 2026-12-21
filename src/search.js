@@ -2,6 +2,7 @@
 // Pure search building blocks (no Obsidian): keyword (BM25) scoring, vector scoring into typed
 // arrays, rank fusion, link-graph boost, filters and score statistics. VaultChatPlugin.search wires
 // them to the index.
+import { invNorm } from './index-store.js';
 
 /** Fold case and accents so "Café" matches "cafe". */
 function fold(s) {
@@ -200,41 +201,55 @@ export class Bm25Index {
 
   /**
    * Bring the index in line with `keys` (adding missing ones with textOf(key), dropping the rest)
-   * and set the score order. Yields to the UI every `slice` added documents when `yieldFn` is
-   * given, so a first build of a large vault doesn't freeze anything. Returns false if `isStale()`
-   * became true meanwhile (a newer sync will follow).
-   */
-  /**
+   * and set the score order. `rest` is awaited after each added document and gives the UI a turn
+   * when it's time (see breather; it returns true if it did). Returns false if `isStale()` became
+   * true meanwhile (a newer sync will follow).
    * @param {any[]} keys
    * @param {(key: any) => string} textOf
-   * @param {{ yieldFn?: (() => Promise<any>) | null, slice?: number, isStale?: () => boolean }} [opts]
+   * @param {{ rest?: (() => Promise<boolean>) | null, isStale?: () => boolean }} [opts]
    */
-  async sync(keys, textOf, { yieldFn = null, slice = 1000, isStale = () => false } = {}) {
+  async sync(keys, textOf, { rest = null, isStale = () => false } = {}) {
     const want = new Set(keys);
     for (const k of [...this.slotOf.keys()]) if (!want.has(k)) this.remove(k);
-    let added = 0;
     for (const k of keys) {
       if (this.slotOf.has(k)) continue;
       this.add(k, textOf(k));
-      if (yieldFn && ++added % slice === 0) { await yieldFn(); if (isStale()) return false; }
+      if (rest && (await rest()) && isStale()) return false;
     }
     this.setOrder(keys);
     return true;
   }
 }
 
-/** Dot product of `q` with each vector (a list of Float32Arrays); masked-out rows get -Infinity. */
-export function scoreVectors(q, vecs, mask) {
+// One loop per element type: a shared one would be slower for both.
+function dotF32(q, v, n) {
+  let a = 0; let b = 0; let c = 0; let d = 0; let i = 0;
+  for (; i + 3 < n; i += 4) { a += q[i] * v[i]; b += q[i + 1] * v[i + 1]; c += q[i + 2] * v[i + 2]; d += q[i + 3] * v[i + 3]; }
+  for (; i < n; i++) a += q[i] * v[i];
+  return a + b + c + d;
+}
+function dotI8(q, v, n) {
+  let a = 0; let b = 0; let c = 0; let d = 0; let i = 0;
+  for (; i + 3 < n; i += 4) { a += q[i] * v[i]; b += q[i + 1] * v[i + 1]; c += q[i + 2] * v[i + 2]; d += q[i + 3] * v[i + 3]; }
+  for (; i < n; i++) a += q[i] * v[i];
+  return a + b + c + d;
+}
+
+/**
+ * Cosine similarity of `q` (unit length) with each vector: Float32Arrays of unit length, or
+ * Int8Arrays (see quantizeVec) with 1 / their length in `inv`. Masked-out rows get -Infinity.
+ * @param {Float32Array} q
+ * @param {(Float32Array | Int8Array)[]} vecs
+ * @param {Uint8Array | null} [mask]
+ * @param {Float32Array | null} [inv]
+ */
+export function scoreVectors(q, vecs, mask, inv) {
   const out = new Float32Array(vecs.length);
-  const len = q.length;
   for (let r = 0; r < vecs.length; r++) {
-    if (mask && !mask[r]) { out[r] = -Infinity; continue; }
     const v = vecs[r];
-    if (!v) { out[r] = -Infinity; continue; }
-    let s = 0;
-    const n = Math.min(len, v.length);
-    for (let i = 0; i < n; i++) s += q[i] * v[i];
-    out[r] = s;
+    if ((mask && !mask[r]) || !v) { out[r] = -Infinity; continue; }
+    const n = Math.min(q.length, v.length);
+    out[r] = v instanceof Int8Array ? dotI8(q, v, n) * (inv ? inv[r] : invNorm(v)) : dotF32(q, v, n);
   }
   return out;
 }
@@ -468,74 +483,4 @@ export function fuseRankings({ vec, kw, relevance = 'off', kwWeight = 1, limit =
   }
   const ids = [...fused.entries()].sort((a, b) => b[1] - a[1] || a[0] - b[0]).map(([i]) => i).slice(0, limit);
   return { ids, fused, stats };
-}
-
-/* ------------------------------ index storage ------------------------------ */
-// Vectors are saved in index.bin next to index.json: a 24-byte header, then for int8 one float32
-// scale per row followed by the int8 rows, or for float32 the rows themselves.
-
-const MAGIC = 0x31494356; // "VCI1" little-endian
-
-/** Encode vectors (all of length `dims`) to an ArrayBuffer. quant: 'int8' | 'f32'. `token` ties it to index.json. */
-export function encodeVectors(vecs, dims, quant, token) {
-  const rows = vecs.length;
-  const header = 24;
-  const isInt8 = quant === 'int8';
-  const size = header + (isInt8 ? rows * 4 + rows * dims : rows * dims * 4);
-  const buf = new ArrayBuffer(Math.ceil(size / 4) * 4);
-  const dv = new DataView(buf);
-  dv.setUint32(0, MAGIC, true);
-  dv.setUint32(4, rows, true);
-  dv.setUint32(8, dims, true);
-  dv.setUint32(12, isInt8 ? 1 : 0, true);
-  dv.setUint32(16, token >>> 0, true);
-  if (isInt8) {
-    const scales = new Float32Array(buf, header, rows);
-    const data = new Int8Array(buf, header + rows * 4, rows * dims);
-    for (let r = 0; r < rows; r++) {
-      const v = vecs[r];
-      let max = 0;
-      for (let i = 0; i < dims; i++) { const a = Math.abs(v[i] || 0); if (a > max) max = a; }
-      const scale = max / 127 || 1;
-      scales[r] = scale;
-      const o = r * dims;
-      for (let i = 0; i < dims; i++) data[o + i] = Math.max(-127, Math.min(127, Math.round((v[i] || 0) / scale)));
-    }
-  } else {
-    const data = new Float32Array(buf, header, rows * dims);
-    for (let r = 0; r < rows; r++) data.set(vecs[r].subarray ? vecs[r].subarray(0, dims) : vecs[r].slice(0, dims), r * dims);
-  }
-  return buf;
-}
-
-/** Decode index.bin. Returns { rows: Float32Array[] (views into one buffer), dims, quant, token } or throws. */
-export function decodeVectors(buf) {
-  if (!buf || buf.byteLength < 24) throw new Error('index.bin is empty or truncated');
-  const dv = new DataView(buf);
-  if (dv.getUint32(0, true) !== MAGIC) throw new Error('index.bin has an unknown format');
-  const rows = dv.getUint32(4, true);
-  const dims = dv.getUint32(8, true);
-  const isInt8 = dv.getUint32(12, true) === 1;
-  const token = dv.getUint32(16, true);
-  const header = 24;
-  const need = header + (isInt8 ? rows * 4 + rows * dims : rows * dims * 4);
-  if (buf.byteLength < need) throw new Error('index.bin is truncated');
-  const all = new Float32Array(rows * dims);
-  if (isInt8) {
-    const scales = new Float32Array(buf, header, rows);
-    const data = new Int8Array(buf, header + rows * 4, rows * dims);
-    for (let r = 0; r < rows; r++) {
-      const s = scales[r]; const o = r * dims;
-      let n = 0;
-      for (let i = 0; i < dims; i++) { const x = data[o + i] * s; all[o + i] = x; n += x * x; }
-      // Re-normalize: quantization nudges the length a little; cosine needs unit vectors.
-      n = Math.sqrt(n) || 1;
-      if (Math.abs(n - 1) > 1e-6) for (let i = 0; i < dims; i++) all[o + i] /= n;
-    }
-  } else {
-    all.set(new Float32Array(buf, header, rows * dims));
-  }
-  const out = new Array(rows);
-  for (let r = 0; r < rows; r++) out[r] = all.subarray(r * dims, (r + 1) * dims);
-  return { rows: out, dims, quant: isInt8 ? 'int8' : 'f32', token };
 }

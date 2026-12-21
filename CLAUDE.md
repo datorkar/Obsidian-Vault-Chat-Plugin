@@ -19,7 +19,7 @@ Obsidian plugin: chat with a vault (notes, canvases, bases, PDFs) via local LLMs
 - Only runtime dependency is `obsidian` (external). Don't add npm runtime deps without good reason; they get bundled.
 - Keep functions that don't need Obsidian pure and exported, so they can be tested.
 - Bump `version` in `manifest.json`, `package.json` and `versions.json` together for a release (`npm version x.y.z --no-git-tag-version`), and rename `## Unreleased` in `CHANGELOG.md` to `## x.y.z`.
-- Runtime files written by the plugin (`data.json`, `index.json`, `index.bin`, `chats/`) are not tracked.
+- Runtime files written by the plugin (`data.json`, `index/`, `chats/`, and `index.json`/`index.bin` from before 1.30) are not tracked.
 
 ## Branches and releases
 - `develop` is the working branch: commit and push all changes there. Add user-facing changes under `## Unreleased` in `CHANGELOG.md`.

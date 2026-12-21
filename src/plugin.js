@@ -3,8 +3,9 @@ import { canvasToText } from './canvas.js';
 import { ChatView } from './chat-view.js';
 import { DEFAULT_SETTINGS, DEFAULT_SYSTEM_PROMPT, EMBED_BATCH, INDEX_VERSION, OLD_DEFAULT_PROMPTS, VIEW_TYPE } from './constants.js';
 import { IMAGE_INDEX_PROMPT, isImageExt, settingsToSave } from './helpers.js';
-import { NAME_ONLY, b64ToF32, bytesToB64, chunkMarkdown, embedPrefixes, embedTextFor, extractPdfText, fileKind, normalizeVec, pdfHasText, pdfPagesToMarkdown, propertiesChunk } from './indexing.js';
-import { Bm25Index, decodeVectors, encodeVectors, fuseRankings, matchesFilters, normalizeFilters, scoreVectors } from './search.js';
+import { NAME_ONLY, bytesToB64, chunkMarkdown, embedPrefixes, embedTextFor, extractPdfText, fileKind, normalizeVec, pdfHasText, pdfPagesToMarkdown, propertiesChunk } from './indexing.js';
+import { Bm25Index, fuseRankings, matchesFilters, normalizeFilters, scoreVectors } from './search.js';
+import { IndexStore, breather, invNorm, quantizeVec } from './index-store.js';
 import { OllamaSetupModal } from './installer.js';
 import { RewriteModal, ToolListModal, ToolLogModal } from './modals.js';
 import { OllamaProvider, OpenAIProvider, guessCaps, isOllamaCloudModel, makeRef, parseRef } from './providers.js';
@@ -319,8 +320,7 @@ export class VaultChatPlugin extends Plugin {
   }
 
   /**
-   * Save the index soon. Saving writes the whole index, which in a large vault takes a moment and
-   * briefly holds up Obsidian, so updates while you type are saved at most every 30 seconds.
+   * Save the index soon: updates while you type are saved at most every 30 seconds.
    */
   saveIndexSoon() {
     if (this.saveTimer) return;
@@ -377,12 +377,10 @@ export class VaultChatPlugin extends Plugin {
     await this.saveData(settingsToSave(this.settings, DEFAULT_SETTINGS));
   }
 
-  get indexPath() {
-    return normalizePath(`${this.manifest.dir}/index.json`);
-  }
-
-  get indexBinPath() {
-    return normalizePath(`${this.manifest.dir}/index.bin`);
+  /** The saved index on disk (made when first needed). */
+  get indexStore() {
+    if (!this._indexStore) this._indexStore = new IndexStore(this.app.vault.adapter, normalizePath(this.manifest.dir));
+    return this._indexStore;
   }
 
   /** Open (or show) the chat panel; returns its ChatView. */
@@ -517,87 +515,34 @@ export class VaultChatPlugin extends Plugin {
   /* ---------------------------- index I/O ---------------------------- */
 
   async loadIndex() {
+    let migrate = false;
     try {
-      const adapter = this.app.vault.adapter;
-      if (!(await adapter.exists(this.indexPath))) return;
-      const raw = JSON.parse(await adapter.read(this.indexPath));
-      let rows = null;
-      if (raw.version === 2) {
-        if (!(await adapter.exists(this.indexBinPath))) throw new Error('index.bin is missing');
-        const bin = decodeVectors(await adapter.readBinary(this.indexBinPath));
-        // Saved together: a different token means one of the two files is from another save.
-        if (bin.token !== raw.token) throw new Error('index.json and index.bin are from different saves');
-        rows = bin.rows;
-      } else if (raw.version !== 1) {
-        return;
-      }
-      let r = 0;
-      const files = {};
-      for (const [path, f] of Object.entries(raw.files || {})) {
-        files[path] = {
-          mtime: f.mtime,
-          kind: f.kind || 'note',
-          noText: !!f.noText,
-          quick: !!f.quick,
-          // Version 1 kept each vector as base64 in the JSON; version 2 keeps them in order in index.bin.
-          chunks: f.chunks.map((c) => ({ heading: c.heading, text: c.text, vec: rows ? rows[r++] : b64ToF32(c.vec) })),
-        };
-      }
-      if (rows && r !== rows.length) throw new Error(`index.bin has ${rows.length} vectors for ${r} chunks`);
-      this.index = { version: INDEX_VERSION, embedModel: raw.embedModel, files, imageDescs: raw.imageDescs || {} };
+      const saved = await this.indexStore.load();
+      if (!saved) return;
+      migrate = saved.migrate;
+      for (const f of Object.values(saved.files)) for (const c of f.chunks) c.vec = this.packVec(c.vec);
+      this.index = { version: INDEX_VERSION, embedModel: saved.embedModel, files: saved.files, imageDescs: saved.imageDescs };
       this.flat = null;
       this.setStatus(this.statusLine());
-      if (raw.version === 1) await this.saveIndex(); // convert to the compact format once
     } catch (e) {
       console.error('[vault-chat] failed to load index', e);
       new Notice('Vault chat: could not load the saved index, it will be rebuilt.');
     }
+    // An index from an older version is converted once; its files are deleted when that's done.
+    if (migrate) try { await this.saveIndex(); } catch (e) { console.warn('[vault-chat] converting the index failed, trying again with the next save', e); }
   }
 
-  /**
-   * Save the index: chunk text and file info in index.json, vectors in index.bin (int8 by default,
-   * a quarter of the size of float32 with practically the same search results). Both carry the
-   * same random token so a half-finished save is detected on load.
-   */
+  /** Save what changed in the index since the last save (see IndexStore). One save at a time. */
   saveIndex() {
     if (this.saveTimer) { window.clearTimeout(this.saveTimer); this.saveTimer = null; }
-    // One save at a time: two saves writing at once could pair index.json from one with index.bin
-    // from the other.
-    const run = (this.saveChain || Promise.resolve()).then(() => this.writeIndex());
+    const run = (this.saveChain || Promise.resolve()).then(() => this.indexStore.save(this.index, this.settings.indexQuantize === 'f32' ? 'f32' : 'int8'));
     this.saveChain = run.catch(() => {});
     return run;
   }
 
-  async writeIndex() {
-    // Serialized file by file, pausing every few milliseconds so a large index doesn't freeze
-    // Obsidian while it's saved. The list of files is taken first: each file's entry is replaced
-    // whole when it changes, so its chunks and vectors stay consistent with each other.
-    const entries = Object.entries(this.index.files);
-    const parts = [];
-    const vecs = [];
-    let dims = 0;
-    let slice = Date.now();
-    for (const [path, f] of entries) {
-      const chunks = f.chunks.filter((c) => c.vec && c.vec.length);
-      for (const c of chunks) {
-        if (!dims) dims = c.vec.length;
-        if (c.vec.length !== dims) throw new Error('The index has vectors of different sizes; rebuild it from scratch.');
-        vecs.push(c.vec);
-      }
-      parts.push(`${JSON.stringify(path)}:${JSON.stringify({
-        mtime: f.mtime,
-        kind: f.kind || 'note',
-        noText: f.noText || undefined,
-        quick: f.quick || undefined,
-        chunks: chunks.map((c) => ({ heading: c.heading, text: c.text })),
-      })}`);
-      if (Date.now() - slice > 12) { await new Promise((r) => setTimeout(r, 0)); slice = Date.now(); }
-    }
-    const token = Math.floor(Math.random() * 0xffffffff) >>> 0;
-    const quant = this.settings.indexQuantize === 'f32' ? 'f32' : 'int8';
-    await this.app.vault.adapter.writeBinary(this.indexBinPath, encodeVectors(vecs, dims, quant, token));
-    const head = JSON.stringify({ version: INDEX_VERSION, token, dims, quant, embedModel: this.index.embedModel, imageDescs: this.index.imageDescs || {} });
-    await this.app.vault.adapter.write(this.indexPath, `${head.slice(0, -1)},"files":{${parts.join(',')}}}`);
+  /** A vector as it's kept in the index: 8-bit numbers (a quarter of the memory) unless turned off. */
+  packVec(v) {
+    return this.settings.indexQuantize === 'f32' ? v : quantizeVec(v);
   }
 
   /* ------------------------------ models ----------------------------- */
@@ -820,7 +765,6 @@ export class VaultChatPlugin extends Plugin {
       });
       this.flat = null;
       if (!todo.length) {
-        // Saving rewrites the whole index: only when something was removed or reset.
         if (changed) await this.saveIndex();
         const s = this.stats();
         this.setStatus(this.statusLine());
@@ -1100,7 +1044,7 @@ export class VaultChatPlugin extends Plugin {
       batch.forEach((x, i) => {
         // Don't overwrite a file that got fully indexed meanwhile.
         if (this.index.files[x.file.path] && !this.index.files[x.file.path].quick) return;
-        this.index.files[x.file.path] = { mtime: x.file.stat.mtime, kind: x.kind, quick: true, chunks: [Object.assign({ vec: vecs[i] }, x.chunk)] };
+        this.index.files[x.file.path] = { mtime: x.file.stat.mtime, kind: x.kind, quick: true, chunks: [Object.assign({ vec: this.packVec(vecs[i]) }, x.chunk)] };
       });
       done += batch.length;
       this.touchFlat();
@@ -1124,7 +1068,6 @@ export class VaultChatPlugin extends Plugin {
     const skip = (f) => { done++; doneW += weight(f); };
     let lastSave = Date.now();
     let saving = null;
-    // Saving writes the whole index, so do it by time rather than after every few files.
     const maybeSave = async (force) => {
       if (saving) return saving;
       if (!force && Date.now() - lastSave < 60000) return;
@@ -1137,7 +1080,7 @@ export class VaultChatPlugin extends Plugin {
       if (!this.app.vault.getAbstractFileByPath(job.file.path)) { done++; doneW += (job.w || 0) - (job.credited || 0); return; }
       this.index.files[job.file.path] = {
         mtime: job.file.stat.mtime, kind: job.kind, noText: job.noText || undefined,
-        chunks: job.chunks.map((c, i) => ({ heading: c.heading, text: c.text, vec: job.vecs[i] })),
+        chunks: job.chunks.map((c, i) => ({ heading: c.heading, text: c.text, vec: this.packVec(job.vecs[i]) })),
       };
       done++;
       doneW += (job.w || 0) - (job.credited || 0);
@@ -1349,6 +1292,8 @@ export class VaultChatPlugin extends Plugin {
       }
       this.flat = flat;
       this.flatVecs = flat.map((c) => c.vec);
+      // Lengths of the 8-bit vectors, worked out once per chunk.
+      this.flatInv = Float32Array.from(flat, ({ chunk: c }) => { if (c.inv === undefined) c.inv = c.vec instanceof Int8Array ? invNorm(c.vec) : 1; return c.inv; });
     }
     return this.flat;
   }
@@ -1367,8 +1312,8 @@ export class VaultChatPlugin extends Plugin {
     let missing = 0;
     for (const k of keys) if (!kw.has(k)) missing++;
     if (missing <= 2000) {
-      // Small change: update right away (tens of milliseconds).
-      await kw.sync(keys, (c) => this.keywordText(c, flat));
+      // Small change: wait for it. If the index changes meanwhile, the next search catches up.
+      if (!(await kw.sync(keys, (c) => this.keywordText(c, flat), { rest: breather(), isStale: () => this.flat !== flat }))) return null;
       this.kwFor = flat;
       return kw;
     }
@@ -1398,7 +1343,7 @@ export class VaultChatPlugin extends Plugin {
       for (;;) {
         const target = this.getFlat();
         const ok = await this.kw.sync(target.map((f) => f.chunk), (c) => this.keywordText(c, target), {
-          yieldFn: () => new Promise((r) => window.setTimeout(r, 0)),
+          rest: breather(),
           isStale: () => this.flat !== target,
         });
         if (ok && this.flat === target) { this.kwFor = target; break; }
@@ -1466,7 +1411,7 @@ export class VaultChatPlugin extends Plugin {
     if (kwIndex && this.kwFor !== flat) kwIndex = null;
     if (!flat.length) return empty;
     const mask = this.filterMask(flat, filters);
-    const vec = scoreVectors(qv, this.flatVecs, mask);
+    const vec = scoreVectors(qv, this.flatVecs, mask, this.flatInv);
     const kw = kwIndex ? kwIndex.score(query, mask) : null;
     const rerankOn = !!s.rerankModel;
     const pool = Math.max(k * (perNote > 0 ? 4 : 2), rerankOn ? Number(s.rerankCandidates) || 30 : 0, 20);

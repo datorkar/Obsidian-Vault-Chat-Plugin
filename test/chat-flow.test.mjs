@@ -1,3 +1,4 @@
+import { IndexStore } from '../src/index-store.js';
 import { test, before, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { TFile } from 'obsidian';
@@ -33,7 +34,7 @@ async function setup() {
   p.statusEl = { setText() {}, setAttr() {} };
   p.chats = new ChatStore(p);
   p.embed = async (t) => t.map((x) => hashEmbed(x));
-  p.index = { version: 2, embedModel: 'e', files: {}, imageDescs: {} };
+  p.index = { version: 3, embedModel: 'e', files: {}, imageDescs: {} };
   for (const k of Object.keys(files)) p.index.files[k] = { mtime: 1, kind: 'note', chunks: [{ heading: '', text: files[k].content, vec: hashEmbed(files[k].content) }] };
   p.supportsThinking = async () => false;
   p.getModelCaps = async () => ['completion', 'tools'];
@@ -128,7 +129,7 @@ test('rebuilding with the model server down keeps the index', async () => {
   p.embed = async () => { throw new Error('ECONNREFUSED'); };
   await p.buildIndex({ full: true });
   assert.equal(Object.keys(p.index.files).length, 6);
-  assert.equal(Object.keys(JSON.parse(app.store.get(p.indexPath)).files).length, 6);
+  assert.equal(Object.keys((await new IndexStore(app.vault.adapter, p.manifest.dir).load()).files).length, 6);
 });
 
 test('search stays right when the index changes while the query is embedded', async () => {

@@ -1,7 +1,7 @@
 export const VIEW_TYPE = 'vault-chat-ollama-view';
 
-/** 1: vectors as base64 inside index.json. 2: vectors in index.bin (see encodeVectors). */
-export const INDEX_VERSION = 2;
+/** 1: vectors as base64 inside index.json. 2: vectors in index.bin. 3: shards in index/ (see IndexStore). */
+export const INDEX_VERSION = 3;
 
 export const EMBED_BATCH = 32;
 
@@ -39,7 +39,7 @@ export const DEFAULT_SETTINGS = {
   linkBoost: 0, // lift notes linked to/from the best matches (0 = off)
   rerankModel: '', // optional reranking model, applied to the best candidates
   rerankCandidates: 30,
-  indexQuantize: 'int8', // how vectors are saved: 'int8' (4× smaller) or 'f32' (exact)
+  indexQuantize: 'int8', // how vectors are kept, in memory and on disk: 'int8' (4× smaller) or 'f32' (exact)
   maxContextChars: 12000,
   relevance: 'balanced', // 'strict' | 'balanced' | 'off': only send excerpts that stand out for this question
   maxPerNote: 3,
