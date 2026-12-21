@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.30.0
 
 ### Safer
 - Code in an answer is only shown, never run. Blocks that another plugin might run (such as `dataviewjs`, `tasks` or `js-engine`) and Dataview's inline `$=` code appear as ordinary code, in the chat and in notes saved from it.
