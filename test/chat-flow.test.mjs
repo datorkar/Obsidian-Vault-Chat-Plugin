@@ -228,3 +228,221 @@ test('approval dialog: "Apply all" covers the rest of the answer, plain Enter do
   t.signal = AbortSignal.abort();
   assert.equal(await t.confirm('Edit', 'c.md', null), false);
 });
+
+/* ------------------------------ 1.30 ------------------------------ */
+
+const PLAN = '1. First question | search: one\n2. Second question | search: two';
+
+/** Research with scripted model answers; starts as soon as the plan is shown. */
+async function research(t, { model, pages = {}, vault = true, web = false }) {
+  const { v, p } = t;
+  p.settings.researchReportThinking = 'off';
+  p.chat = async (msgs, onToken, signal) => {
+    const text = msgs[0].content;
+    if (signal.aborted) throw Object.assign(new Error('x'), { name: 'AbortError' });
+    if (/sub-question/i.test(text) && !/Findings/.test(text) && !v.messagesEl.querySelector('.vco-plan-done')) return { content: PLAN };
+    return { content: await model(text, signal) };
+  };
+  patch(VaultTools.prototype, 'searchWith', async (q) => ({ results: Object.keys(pages).filter((u) => u.includes(q)).map((url) => ({ url, title: url })), via: '' }));
+  patch(VaultTools.prototype, 'fetchPage', async (url) => ({ u: url, title: url, text: await pages[url]() }));
+  v.researchMode = true;
+  v.inputEl.value = 'big question';
+  const running = v.send();
+  while (!v.messagesEl.querySelector('.vco-plan')) await tick(2);
+  const [vaultCb, webCb] = v.messagesEl.querySelectorAll('.vco-plan input');
+  vaultCb.checked = vault; webCb.checked = web;
+  v.messagesEl.querySelector('.vco-plan .mod-cta').onclick();
+  return running;
+}
+const isReport = (text) => text.startsWith('Write a research report');
+
+test('research: Stop halfway, then the report from what was found', async () => {
+  const t = await setup();
+  const { v, button } = t;
+  let calls = 0; let reportPrompt = '';
+  const model = async (text) => {
+    if (isReport(text)) { reportPrompt = text; return 'The report [1].'; }
+    if (++calls === 1) return 'topic1 is a fact [1]';
+    v.stop(); throw Object.assign(new Error('x'), { name: 'AbortError' });
+  };
+  t.p.search = async () => Object.assign([{ path: 'N1.md', heading: '', kind: 'note', text: 'note 1', score: 1 }], { meta: {} });
+  await research(t, { model });
+  assert.match(v.messagesEl.textContent, /\(stopped\)/);
+  assert.equal(v.messagesEl.querySelector('.vco-live'), null, 'nothing looks busy any more');
+  assert.equal(v.history.length, 0);
+  button('Write the report with what\'s found').onclick();
+  while (v.abort) await tick(2);
+  assert.match(reportPrompt, /### First question\ntopic1 is a fact \[1\]/);
+  assert.match(reportPrompt, /### Second question\n\(Not researched\.\)/);
+  assert.match(v.messagesEl.textContent, /The report/);
+  assert.doesNotMatch(v.messagesEl.textContent, /\(stopped\)/);
+  assert.equal(v.history.length, 2);
+  assert.equal(button('Try again'), undefined);
+  assert.ok(button('Save as note'));
+});
+
+test('research: one failed model call is retried or skipped, not the end', async () => {
+  const t = await setup();
+  t.p.search = async (q) => Object.assign([{ path: `${q}.md`, heading: '', kind: 'note', text: q, score: 1 }], { meta: {} });
+  let failed = 0;
+  await research(t, { model: async (text) => {
+    if (isReport(text)) return 'Report';
+    if (/First question/.test(text)) { failed++; throw new Error('model crashed'); }
+    return 'a fact [2]';
+  } });
+  assert.equal(failed, 2, 'tried twice');
+  assert.match(t.v.messagesEl.textContent, /model call failed \(model crashed\)/);
+  assert.equal(t.v.history.length, 2, 'the report was written');
+});
+
+test('research: a failing report can be written again', async () => {
+  const t = await setup();
+  t.p.search = async (q) => Object.assign([{ path: `${q}.md`, heading: '', kind: 'note', text: q, score: 1 }], { meta: {} });
+  let reports = 0;
+  await research(t, { model: async (text) => { if (!isReport(text)) return 'a fact [1]'; if (++reports === 1) throw new Error('out of memory'); return 'Second try'; } });
+  assert.match(t.v.messagesEl.querySelector('.vco-error').textContent, /out of memory/);
+  t.button('Write the report with what\'s found').onclick();
+  while (t.v.abort) await tick(2);
+  assert.equal(t.v.messagesEl.querySelector('.vco-error'), null);
+  assert.match(t.v.messagesEl.textContent, /Second try/);
+});
+
+test('research: the pages of a sub-question load at the same time; a broken one is replaced', async () => {
+  const t = await setup();
+  t.p.settings.researchWebPages = 2;
+  let loading = 0; let most = 0; const read = [];
+  const page = (text) => async () => { most = Math.max(most, ++loading); await tick(5); loading--; if (!text) throw new Error('HTTP 500'); return text; };
+  await research(t, {
+    vault: false, web: true,
+    pages: { 'https://a.com/one': page(''), 'https://b.com/one': page('B'), 'https://c.com/one': page('C'), 'https://d.com/one': page('D') },
+    model: async (text) => { if (isReport(text)) return 'Report'; read.push(/https:\/\/(\w)/.exec(text)[1]); return 'fact [1]'; },
+  });
+  assert.equal(most, 2);
+  assert.deepEqual(read, ['b', 'c'], 'two pages read, in order; the fourth was never needed');
+  assert.match(t.v.messagesEl.textContent, /Couldn't read a\.com: HTTP 500/);
+});
+
+test('the chat on screen is reopened from the saved layout', async () => {
+  const t = await setup();
+  t.p.chat = async () => ({ content: 'hello there' });
+  let saves = 0; t.app.workspace.requestSaveLayout = () => { saves++; };
+  await t.ask('hi');
+  assert.ok(saves > 0);
+  const state = t.v.getState();
+  assert.ok(state.chatId);
+  const again = async (st, before = () => {}) => {
+    const v2 = new ChatView({ app: t.app }, t.p); document.body.appendChild(v2.contentEl);
+    await v2.onOpen(); const done = v2.setState(st, {}); before(v2); await done; return v2;
+  };
+  const v2 = await again(state);
+  assert.equal(v2.chatId, state.chatId);
+  assert.match(v2.messagesEl.textContent, /hello there/);
+  v2.reset();
+  assert.equal(v2.getState().chatId, null);
+  assert.equal((await again({ chatId: 'deleted' })).chatId, null, 'a deleted chat: just empty');
+  const busy = await again(state, (v) => v.addMessage('user'));
+  assert.equal(busy.chatId, null, 'a question asked meanwhile is not thrown away');
+});
+
+test('Esc stops an answer, but only closes the @ list when that is open', async () => {
+  const t = await setup();
+  const { v } = t;
+  t.p.chat = async (_m, _t, signal) => untilStopped(signal);
+  const esc = () => v.inputEl.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  const answer = t.ask('hi');
+  await tick();
+  v.inputEl.value = '@N'; v.inputEl.setSelectionRange(2, 2);
+  t.app.metadataCache.fileToLinktext = (f) => f.basename;
+  v.updateMentions();
+  assert.ok(v.mention);
+  esc();
+  assert.ok(!v.mention && v.abort, 'still answering');
+  esc();
+  assert.equal(v.abort, null);
+  await answer;
+});
+
+test('the jump button shows while scrolled up', async () => {
+  const { v } = await setup();
+  const m = v.messagesEl;
+  Object.defineProperty(m, 'scrollHeight', { value: 1000 }); Object.defineProperty(m, 'clientHeight', { value: 200 });
+  const hidden = () => v.jumpBtn.classList.contains('vco-hidden');
+  assert.ok(hidden());
+  m.scrollTop = 100; m.dispatchEvent(new window.Event('scroll'));
+  assert.ok(!hidden());
+  v.scrollDown();
+  assert.equal(m.scrollTop, 100, 'streaming does not pull you down');
+  v.jumpBtn.onclick();
+  assert.equal(m.scrollTop, 1000);
+  assert.ok(hidden());
+});
+
+test('@ lists the last opened notes first, then the last changed', async () => {
+  const { app, v } = await setup();
+  app.metadataCache.fileToLinktext = (f) => f.basename;
+  app.vault.getAbstractFileByPath('N4.md').stat.mtime = 50;
+  app.workspace.getLastOpenFiles = () => ['N3.md', 'gone.md', 'N2.md'];
+  assert.deepEqual(v.mentionItems().slice(0, 3).map((x) => x.label), ['N3', 'N2', 'N4']);
+});
+
+test('read_note continues where it was cut off', async () => {
+  const { app, p } = await setup();
+  p.settings.numCtx = 512; // 3,000 characters at a time
+  const text = Array.from({ length: 700 }, (_, i) => `line ${i}`).join('\n');
+  app.vault.read = async () => text;
+  const vt = new VaultTools(p);
+  let got = ''; let start; let parts = 0;
+  do {
+    const { result } = await vt.readNote({ path: 'N1.md', start });
+    const m = /call read_note with start: (\d+)/.exec(result);
+    got += result.replace(/^[\s\S]*?\n\n(\(From character \d+\)\n)?/, '').replace(/\n…\(cut off at[^\n]*$/, '');
+    start = m ? Number(m[1]) : 0; parts++;
+  } while (start);
+  assert.equal(got, text);
+  assert.equal(parts, 3);
+  await assert.rejects(vt.readNote({ path: 'N1.md', start: 1e6 }), /has only/);
+});
+
+test('chat history search finds what was said, and shows where', async () => {
+  const { p } = await setup();
+  const chat = (id, title, ...texts) => p.chats.save({ id, title, transcript: texts.map((text, i) => ({ role: i % 2 ? 'assistant' : 'user', text })) });
+  await chat('a', 'Shaders', 'How do I bake it?', '<think>secret plan</think>Use a Render Target and bake once.');
+  await chat('b', 'Other', 'hello', 'hi');
+  const find = async (q) => (await p.chats.searchText(q, await p.chats.list())).map((x) => [x.chat.id, x.snippet]);
+  assert.deepEqual((await find('')).map((x) => x[0]), ['b', 'a']);
+  assert.deepEqual(await find('shad'), [['a', '']]);
+  const [[id, snippet]] = await find('shaders render target');
+  assert.equal(id, 'a'); assert.match(snippet, /Use a Render Target/);
+  assert.deepEqual(await find('secret'), [], 'not the reasoning');
+  await chat('b', 'Other', 'hello', 'render target too');
+  assert.equal((await find('render target')).length, 2, 'a chat that went on is read again');
+});
+
+test('settings: sections stay open and the page stays put when it is redrawn', async () => {
+  const { VaultChatSettingTab } = await import('../src/settings.js');
+  const { p, app } = await setup();
+  const tab = /** @type {any} */ (new VaultChatSettingTab(app, p));
+  tab.containerEl = document.createElement('div');
+  tab.renderAll = (el) => { for (const n of ['Models', 'Retrieval']) { el.createEl('h3', { text: n }); el.createDiv({ text: `${n} a` }); el.createDiv({ text: `${n} b` }); } };
+  tab.display();
+  const open = () => [...tab.containerEl.querySelectorAll('details')].map((d) => d.open);
+  assert.deepEqual(open(), [true, false]);
+  assert.equal(tab.containerEl.querySelectorAll('details')[1].querySelectorAll('.vco-section-body > div').length, 2);
+  tab.containerEl.querySelectorAll('details')[1].open = true;
+  await tick();
+  tab.containerEl.scrollTop = 300;
+  tab.display();
+  assert.deepEqual(open(), [true, true]);
+  assert.equal(tab.containerEl.scrollTop, 300);
+  tab.hide(); tab.display();
+  assert.equal(tab.containerEl.scrollTop, 0);
+});
+
+test('embedding requests keep the model loaded', async () => {
+  const { OllamaProvider } = await import('../src/providers.js');
+  const { p } = await setup();
+  p.settings.keepAliveMinutes = 45;
+  assert.deepEqual(OllamaProvider.prototype.keepAlive.call({ plugin: p }), { keep_alive: '45m' });
+  p.settings.keepAliveMinutes = -1;
+  assert.deepEqual(OllamaProvider.prototype.keepAlive.call({ plugin: p }), { keep_alive: -1 });
+});

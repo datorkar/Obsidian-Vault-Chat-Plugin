@@ -78,6 +78,22 @@ export class ChatView extends ItemView {
   getDisplayText() { return 'Vault chat'; }
   getIcon() { return 'message-square'; }
 
+  /** Kept in Obsidian's workspace layout, so the chat on screen is there again after a restart. */
+  getState() { return Object.assign({}, super.getState(), { chatId: this.chatId }); }
+
+  async setState(state, result) {
+    await super.setState(state, result);
+    const id = state && state.chatId;
+    if (!id || this.chatId === id) return;
+    try { await this.loadChat(id, { ifUnused: true }); } catch (_) { /* deleted since */ }
+  }
+
+  /** Another chat is on screen: have Obsidian save the layout (with getState above). */
+  chatChanged() {
+    const ws = /** @type {any} */ (this.app.workspace);
+    if (ws.requestSaveLayout) ws.requestSaveLayout();
+  }
+
   async onOpen() {
     const root = this.contentEl;
     root.empty();
@@ -102,7 +118,14 @@ export class ChatView extends ItemView {
     this.messagesEl.addEventListener('scroll', () => {
       const m = this.messagesEl;
       this.followBottom = m.scrollHeight - m.scrollTop - m.clientHeight < 60;
+      this.updateJump();
     }, { passive: true });
+    // Esc stops the answer (unless it just closed the @ list).
+    root.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || !this.abort) return;
+      e.preventDefault(); e.stopPropagation();
+      this.stop();
+    });
     this.messagesEl.on('click', 'a.internal-link', (evt, a) => {
       evt.preventDefault();
       const href = a.getAttr('data-href') || a.getAttr('href');
@@ -110,6 +133,9 @@ export class ChatView extends ItemView {
     });
 
     const footer = root.createDiv({ cls: 'vco-footer' });
+    this.jumpBtn = footer.createEl('button', { cls: 'vco-jump vco-hidden', attr: { 'aria-label': 'Jump to the latest message' } });
+    try { setIcon(this.jumpBtn, 'arrow-down'); } catch (_) { this.jumpBtn.setText('↓'); }
+    this.jumpBtn.onclick = () => this.scrollDown(true);
     const toggles = footer.createDiv({ cls: 'vco-toggles' });
     const vaultLbl = toggles.createEl('label');
     const vaultCb = vaultLbl.createEl('input', { type: 'checkbox' });
@@ -170,7 +196,7 @@ export class ChatView extends ItemView {
     attachBtn.onclick = () => fileInput.click();
     this.inputEl = inputRow.createEl('textarea', {
       cls: 'vco-input',
-      attr: { placeholder: 'Ask about your vault…', title: 'Enter to send, Shift+Enter for a new line. Paste or drop images to include them.', rows: '2' },
+      attr: { placeholder: 'Ask about your vault…', title: 'Enter to send, Shift+Enter for a new line, Esc to stop an answer. Paste or drop images to include them.', rows: '2' },
     });
     this.defaultPlaceholder = this.inputEl.placeholder;
     this.inputEl.addEventListener('paste', (e) => {
@@ -311,6 +337,8 @@ export class ChatView extends ItemView {
 
   showEmptyState() {
     this.messagesEl.empty();
+    this.followBottom = true;
+    this.updateJump();
     const e = this.messagesEl.createDiv({ cls: 'vco-empty' });
     if (!this.plugin.isConfigured()) {
       e.addClass('vco-setup');
@@ -334,7 +362,7 @@ export class ChatView extends ItemView {
     const remote = this.plugin.isCloudRef(ref);
     const where = this.plugin.isOllamaCloudRef(ref) ? 'Ollama\'s cloud (ollama.com) 🌐' : remote ? `${this.plugin.getProvider(parseRef(ref).pid).name} (remote server) 🌐` : 'your local model';
     e.createEl('p', { text: `Ask anything about your notes. Relevant excerpts are retrieved from your vault and sent to ${where}.` });
-    e.createEl('p', { cls: 'vco-hint', text: 'Enter to send · Shift+Enter for a new line · paste or drop images to include them' });
+    e.createEl('p', { cls: 'vco-hint', text: 'Enter to send · Shift+Enter for a new line · Esc to stop · paste or drop images to include them' });
     if (!this.plugin.stats().files) e.createEl('p', { text: this.plugin.settings.autoIndex ? 'Your vault is being indexed. This happens once; after that, changed notes update by themselves.' : 'Your vault is not indexed yet. Run "Update index" from the command palette, or turn on "Keep index up to date automatically" in settings.', cls: 'vco-warn' });
   }
 
@@ -343,6 +371,7 @@ export class ChatView extends ItemView {
     this.conv = newConversation();
     this.lastTurn = null;
     this.showEmptyState();
+    this.chatChanged();
   }
 
   /** Put text in the input (from the editor's selection actions) and optionally send it. */
@@ -356,10 +385,14 @@ export class ChatView extends ItemView {
 
   /* ------------------------------ @ mentions ------------------------------ */
 
-  /** Notes, canvases, PDFs, bases and folders that can be mentioned. */
+  /** Notes, canvases, PDFs and bases that can be mentioned (last opened first, then last changed), and folders. */
   mentionItems() {
     const out = [];
-    for (const f of this.app.vault.getFiles()) {
+    const ws = /** @type {any} */ (this.app.workspace);
+    const opened = new Map((ws.getLastOpenFiles ? ws.getLastOpenFiles() : []).map((path, i) => [path, i]));
+    const rank = (f) => opened.get(f.path) ?? Infinity;
+    const files = this.app.vault.getFiles().slice().sort((a, b) => { const x = rank(a); const y = rank(b); return x === y ? b.stat.mtime - a.stat.mtime : x - y; });
+    for (const f of files) {
       const kind = fileKind(f);
       if (!kind || kind === 'image' || this.plugin.isExcluded(f.path)) continue;
       out.push({ label: kind === 'note' ? f.basename : f.name, path: f.path, kind, link: kind === 'note' ? this.app.metadataCache.fileToLinktext(f, '') : f.path });
@@ -437,7 +470,7 @@ export class ChatView extends ItemView {
 
   /** Remember one exchange (and save the chat when saving is on). */
   async recordExchange(user, assistant, conv = this.conv) {
-    if (!conv.chatId) { conv.chatId = newChatId(); conv.chatCreated = Date.now(); }
+    if (!conv.chatId) { conv.chatId = newChatId(); conv.chatCreated = Date.now(); this.chatChanged(); }
     if (user) conv.transcript.push(user);
     if (assistant) conv.transcript.push(assistant);
     await this.persistChat(conv);
@@ -457,9 +490,15 @@ export class ChatView extends ItemView {
     try { await p.chats.save(this.chatRecord(conv), Number(p.settings.maxSavedChats) || 200); } catch (e) { console.warn('[vault-chat] saving the chat failed', e); }
   }
 
-  /** Show a saved chat and continue it. */
-  async loadChat(id) {
+  /**
+   * Show a saved chat and continue it. ifUnused: not if a conversation was started meanwhile.
+   * @param {string} id
+   * @param {{ ifUnused?: boolean }} [opts]
+   */
+  async loadChat(id, { ifUnused = false } = {}) {
+    const before = this.conv;
     const chat = await this.plugin.chats.load(id);
+    if (ifUnused && (this.conv !== before || this.abort || this.messagesEl.querySelector('.vco-msg'))) return;
     this.reset();
     const conv = this.conv;
     conv.chatId = chat.id;
@@ -472,6 +511,7 @@ export class ChatView extends ItemView {
     this.messagesEl.empty();
     for (const m of conv.transcript) { if (this.conv !== conv) return; await this.renderSaved(m); }
     if (!this.transcript.length) this.showEmptyState();
+    this.chatChanged();
     this.scrollDown(true);
   }
 
@@ -656,8 +696,13 @@ export class ChatView extends ItemView {
   scrollDown(force = false) {
     const m = this.messagesEl;
     if (force) this.followBottom = true;
-    if (this.followBottom === false) return;
-    m.scrollTop = m.scrollHeight;
+    if (this.followBottom !== false) m.scrollTop = m.scrollHeight;
+    this.updateJump();
+  }
+
+  /** The button to the newest message shows while you're scrolled up. */
+  updateJump() {
+    if (this.jumpBtn) this.jumpBtn.toggleClass('vco-hidden', this.followBottom !== false);
   }
 
   /**
@@ -1242,9 +1287,35 @@ export class ChatView extends ItemView {
       };
       return { ask, check, signal };
     };
+    /** @type {{ register: SourceRegister, subs: { q: string, notes: string[], text: string | null }[], seg: any }} what was gathered, for the report */
+    const found = { register: new SourceRegister(), subs: [], seg: null };
+    /** Run one phase; when it's stopped or fails, offer to go on from what's there. */
+    const attempt = async (job) => {
+      try { await job(); } catch (e) {
+        status.remove();
+        const why = e.name === 'AbortError' ? a.body.createDiv({ cls: 'vco-pending', text: '(stopped)' }) : a.body.createDiv({ cls: 'vco-error', text: `Error: ${e.message}` });
+        if (e.name !== 'AbortError') console.error('[vault-chat] research', e);
+        // Not once another question was asked while the plan was waiting.
+        if (this.messagesEl.lastElementChild !== a.wrap || this.conv !== conv) return;
+        const bar = this.answerBar(a.wrap);
+        this.offerRetry(bar, turn);
+        if (!found.subs.some((x) => x.notes.length)) return;
+        const write = this.answerButton(bar, 'file-text', 'Write the report with what\'s found', () => {
+          if (this.abort || this.conv !== conv) return;
+          this.clearRetry();
+          why.remove();
+          const run = begin();
+          attempt(() => this.writeResearchReport(a, question, found, run, conv));
+        });
+        this.lastTurn.buttons.push(write);
+      } finally {
+        if (this.abort === ctrl) { this.abort = null; this.sendBtn.setText('Send'); }
+        this.scrollDown();
+      }
+    };
     const { ask } = begin();
     const max = Math.max(2, Math.min(8, Number(p.settings.researchQuestions) || 5));
-    try {
+    await attempt(async () => {
       // 1. Plan. Without thinking and with a cap: small models can reason for minutes about a
       // five-line list, and on a CPU that's a long, silent wait. The plan streams in as it's written.
       const today = new Date().toISOString().slice(0, 10);
@@ -1268,17 +1339,9 @@ export class ChatView extends ItemView {
       const choice = await this.showResearchPlan(a, question, plan);
       if (!choice) { a.body.createDiv({ cls: 'vco-pending', text: '(research cancelled)' }); return; }
       const run = begin();
-      await this.runResearch(a, question, choice, run, conv);
-    } catch (e) {
-      status.remove();
-      if (e.name === 'AbortError') a.body.createDiv({ cls: 'vco-pending', text: '(stopped)' });
-      else { a.body.createDiv({ cls: 'vco-error', text: `Error: ${e.message}` }); console.error('[vault-chat] research', e); }
-      // Not once another question was asked while the plan was waiting.
-      if (this.messagesEl.lastElementChild === a.wrap) this.offerRetry(this.answerBar(a.wrap), turn);
-    } finally {
-      if (this.abort === ctrl) { this.abort = null; this.sendBtn.setText('Send'); }
-      this.scrollDown();
-    }
+      await this.gatherResearch(a, choice, run, found);
+      await this.writeResearchReport(a, question, found, run, conv);
+    });
   }
 
   /** The plan as an editable card. Resolves { plan, web, vault } on Start, null on Cancel. */
@@ -1325,9 +1388,14 @@ export class ChatView extends ItemView {
     });
   }
 
-  async runResearch(a, question, { plan, web, vault }, { ask, check, signal }, conv) {
+  /**
+   * Search and read for each sub-question; the notes go in found.subs as they're made. The model
+   * works on one source at a time while the pages it needs next are loading. A source whose notes
+   * fail is skipped; only when the model fails several times in a row does the run end.
+   */
+  async gatherResearch(a, { plan, web, vault }, { ask, check, signal }, found) {
     const p = this.plugin;
-    const register = new SourceRegister();
+    const { register } = found;
     const vt = new VaultTools(p);
     vt.signal = signal;
     const acts = a.body.createDiv({ cls: 'vco-actions' });
@@ -1339,64 +1407,111 @@ export class ChatView extends ItemView {
     // What one extraction call may hold: most of the window, minus prompt and answer.
     const srcChars = Math.max(3000, Math.min(24000, Math.round((Number(p.settings.numCtx) || 32768) * 0.55 * 3.5)));
     const seenUrls = new Set();
-    const findings = [];
-    for (let i = 0; i < plan.length; i++) {
-      const sub = plan[i];
-      const tag = `${i + 1}/${plan.length}`;
-      const notes = [];
-      const extract = async (label, text, nums) => {
-        const out = await ask(RESEARCH_EXTRACT_PROMPT(sub.q, label, text.slice(0, srcChars), nums), { think: false, maxTokens: 500 });
-        if (out && !/^\W*NONE\W*$/i.test(out) && !/^\W*NONE\b/.test(out)) notes.push(out);
-      };
-      if (vault) {
-        step(`${tag} Searching your vault: ${sub.q}`);
-        const hits = await orStopped(p.search(sub.q, vaultHits, { relevance: 'balanced', perNote: 2 }), signal);
-        if (hits.length) {
-          const blocks = hits.map((h) => { const n = register.add({ path: h.path, heading: h.heading, kind: h.kind, text: h.text, score: h.score, via: 'researched' }); return { n, text: `[${n}] ${h.path}${h.heading ? ' > ' + h.heading : ''}\n${h.text}` }; });
-          step(`${tag} Reading ${hits.length} excerpt${hits.length > 1 ? 's' : ''} from your vault…`);
-          await extract('excerpts from the user\'s notes', blocks.map((b) => b.text).join('\n\n'), blocks.map((b) => `[${b.n}]`).join(', '));
-          done(`${tag} Vault: ${hits.length} excerpt${hits.length > 1 ? 's' : ''} for “${sub.q}”`);
-        } else done(`${tag} Vault: nothing relevant for “${sub.q}”`);
-      }
-      if (web) {
-        step(`${tag} Searching the web: ${sub.search}`);
-        let results = []; let via = '';
-        try { ({ results, via } = await orStopped(vt.searchWith(sub.search, false), signal)); } catch (e) { check(); done(`${tag} Web search failed: ${e.message}`, 'error'); }
-        results = results.filter((r) => /^https?:\/\//i.test(r.url) && !seenUrls.has(r.url));
-        done(`${tag} Searched the web for “${sub.search}”${via}: ${results.length} result${results.length === 1 ? '' : 's'}`);
-        let read = 0;
-        for (const r of results) {
-          if (read >= webPages) break;
+    let failures = 0; // model calls in a row
+    /** A model call that may fail: tried twice, then null. */
+    const tryAsk = async (content, opts, what) => {
+      for (let attempt = 1; ; attempt++) {
+        try { const out = await ask(content, opts); failures = 0; return out; } catch (e) {
           check();
-          seenUrls.add(r.url);
-          let host = r.url; try { host = new URL(r.url).hostname.replace(/^www\./, ''); } catch (_) { /* keep */ }
-          step(`${tag} Reading ${host}…`);
-          let page;
-          try { page = await orStopped(vt.fetchPage(r.url), signal); } catch (e) { check(); done(`${tag} Couldn't read ${host}: ${e.message}`, 'error'); continue; }
-          read++;
-          const n = register.add({ url: page.u, title: page.title || r.title, text: page.text.slice(0, 2000), via: 'researched' });
-          step(`${tag} Taking notes from ${host}…`);
-          const before = notes.length;
-          await extract(`[${n}] ${page.title || r.title} (${page.u})`, page.text, `[${n}]`);
-          done(`${tag} Read ${host}${notes.length > before ? '' : ' (nothing relevant)'}`);
+          if (attempt === 1) continue;
+          done(`${what}: the model call failed (${e.message})`, 'error');
+          if (++failures >= 3) throw e;
+          return null;
         }
       }
-      check();
-      let text = notes.join('\n');
-      if (!text) text = '(No relevant information found.)';
-      else if (text.length > 1800) {
-        step(`${tag} Summing up: ${sub.q}`);
-        text = await ask(RESEARCH_CONDENSE_PROMPT(sub.q, text), { think: false, maxTokens: 400 });
+    };
+    try {
+      for (const { q } of plan) found.subs.push({ q, notes: [], text: null });
+      for (let i = 0; i < plan.length; i++) {
+        const sub = plan[i];
+        const tag = `${i + 1}/${plan.length}`;
+        const { notes } = found.subs[i];
+        const extract = async (label, text, nums) => {
+          const out = await tryAsk(RESEARCH_EXTRACT_PROMPT(sub.q, label, text.slice(0, srcChars), nums), { think: false, maxTokens: 500 }, `${tag} Taking notes`);
+          if (out && !/^\W*NONE\b/i.test(out)) notes.push(out);
+          return out !== null;
+        };
+        // The web search and the first pages load while the model reads the vault excerpts.
+        const searching = web ? this.researchPages(vt, sub.search, webPages, seenUrls, signal) : null;
+        if (vault) {
+          step(`${tag} Searching your vault: ${sub.q}`);
+          let hits = [];
+          try { hits = await orStopped(p.search(sub.q, vaultHits, { relevance: 'balanced', perNote: 2 }), signal); } catch (e) { check(); done(`${tag} Vault search failed: ${e.message}`, 'error'); }
+          if (hits.length) {
+            const blocks = hits.map((h) => { const n = register.add({ path: h.path, heading: h.heading, kind: h.kind, text: h.text, score: h.score, via: 'researched' }); return { n, text: `[${n}] ${h.path}${h.heading ? ' > ' + h.heading : ''}\n${h.text}` }; });
+            step(`${tag} Reading ${hits.length} excerpt${hits.length > 1 ? 's' : ''} from your vault…`);
+            await extract('excerpts from the user\'s notes', blocks.map((b) => b.text).join('\n\n'), blocks.map((b) => `[${b.n}]`).join(', '));
+            done(`${tag} Vault: ${hits.length} excerpt${hits.length > 1 ? 's' : ''} for “${sub.q}”`);
+          } else done(`${tag} Vault: nothing relevant for “${sub.q}”`);
+        }
+        if (searching) {
+          step(`${tag} Searching the web: ${sub.search}`);
+          const { count, via, error, next } = await orStopped(searching, signal);
+          if (error) done(`${tag} Web search failed: ${error.message}`, 'error');
+          else done(`${tag} Searched the web for “${sub.search}”${via}: ${count} result${count === 1 ? '' : 's'}`);
+          for (let item = next(); item; item = next()) {
+            const { r, host } = item;
+            step(`${tag} Reading ${host}…`);
+            const { page, error: failed } = await orStopped(item.loading, signal);
+            if (!page) { done(`${tag} Couldn't read ${host}: ${failed.message}`, 'error'); continue; }
+            const n = register.add({ url: page.u, title: page.title || r.title, text: page.text.slice(0, 2000), via: 'researched' });
+            step(`${tag} Taking notes from ${host}…`);
+            const before = notes.length;
+            const ok = await extract(`[${n}] ${page.title || r.title} (${page.u})`, page.text, `[${n}]`);
+            if (ok) done(`${tag} Read ${host}${notes.length > before ? '' : ' (nothing relevant)'}`);
+          }
+        }
+        check();
+        const text = notes.join('\n');
+        if (text.length > 1800) {
+          step(`${tag} Summing up: ${sub.q}`);
+          found.subs[i].text = await tryAsk(RESEARCH_CONDENSE_PROMPT(sub.q, text), { think: false, maxTokens: 400 }, `${tag} Summing up`);
+        }
+        found.subs[i].text = found.subs[i].text || text.slice(0, 4000) || '(No relevant information found.)';
       }
-      findings.push(`### ${sub.q}\n${text}`);
-    }
+    } finally { status.remove(); }
+  }
 
+  /**
+   * Search the web and start loading the first `want` pages at once. next() gives the pages in
+   * the order of the results, as { r, host, loading: Promise<{ page?, error? }> }; for each one
+   * that couldn't be read, another result is loaded. Never rejects.
+   */
+  async researchPages(vt, query, want, seenUrls, signal) {
+    let results = []; let via = ''; let error = null;
+    try { ({ results, via } = await vt.searchWith(query, false)); } catch (e) { error = e; }
+    results = results.filter((r) => /^https?:\/\//i.test(r.url) && !seenUrls.has(r.url));
+    const count = results.length;
+    const queue = [];
+    const load = () => {
+      if (signal.aborted) return;
+      let r = results.shift();
+      while (r && seenUrls.has(r.url)) r = results.shift();
+      if (!r) return;
+      seenUrls.add(r.url);
+      let host = r.url; try { host = new URL(r.url).hostname.replace(/^www\./, ''); } catch (_) { /* keep */ }
+      const loading = vt.fetchPage(r.url).then((page) => ({ page }), (e) => { load(); return { error: e }; });
+      queue.push({ r, host, loading });
+    };
+    for (let i = 0; i < want; i++) load();
+    return { count, via, error, next: () => queue.shift() };
+  }
+
+  /** The report from what was gathered, also when that was stopped halfway. */
+  async writeResearchReport(a, question, found, { ask, signal }, conv) {
+    const p = this.plugin;
+    const { register } = found;
+    if (found.seg) found.seg.remove(); // an unfinished one
+    const findings = found.subs.map((x) => `### ${x.q}\n${x.text || x.notes.join('\n').slice(0, 4000) || '(Not researched.)'}`);
+    const status = a.body.createDiv({ cls: 'vco-pending vco-live' });
+    const step = (text) => { status.setText(text); this.scrollDown(); };
     // The report. Thinking (when the chat panel's toggle is on) is kept short by default: with all
     // the findings in front of it, a small model can reason for many minutes. Ollama has no limit for
     // that, so the plugin stops the reasoning at a budget and asks again without thinking, handing
     // over what it reasoned so far.
     step('Writing the report…');
     const seg = a.body.createDiv({ cls: 'vco-seg markdown-rendered' });
+    found.seg = seg;
     let md = '';
     const queue = this.answerQueue();
     const schedule = () => queue.request(() => ({ el: seg, text: md }));
@@ -1416,29 +1531,30 @@ export class ChatView extends ItemView {
       }
     };
     let report;
-    if (!thinkingOn) report = await ask(prompt, { think: false }, onPiece);
-    else if (mode === 'full') report = await ask(prompt, {}, onPiece);
-    else {
-      sub = new AbortController();
-      const parent = signal;
-      parent.addEventListener('abort', () => sub.abort(), { once: true });
-      try {
-        report = await ask(prompt, { think: true, signal: sub.signal }, onPiece);
-      } catch (e) {
-        if (!cut || parent.aborted) throw e;
+    try {
+      if (!thinkingOn) report = await ask(prompt, { think: false }, onPiece);
+      else if (mode === 'full') report = await ask(prompt, {}, onPiece);
+      else {
+        sub = new AbortController();
+        const parent = signal;
+        parent.addEventListener('abort', () => sub.abort(), { once: true });
+        try {
+          report = await ask(prompt, { think: true, signal: sub.signal }, onPiece);
+        } catch (e) {
+          if (!cut || parent.aborted) throw e;
+        }
+        if (cut) {
+          const notes = reasoning();
+          md = `<think>${notes}\n\n(Thinking cut short here to save time.)</think>`;
+          await render();
+          step('Writing the report…');
+          report = await ask(`${prompt}\n\nYour notes from thinking about this report so far (use them; don't repeat them):\n${notes}`, { think: false }, (piece) => { md += piece; status.hide(); schedule(); });
+        }
       }
-      if (cut) {
-        const notes = reasoning();
-        md = `<think>${notes}\n\n(Thinking cut short here to save time.)</think>`;
-        await render();
-        step('Writing the report…');
-        report = await ask(`${prompt}\n\nYour notes from thinking about this report so far (use them; don't repeat them):\n${notes}`, { think: false }, (piece) => { md += piece; status.hide(); schedule(); });
-      }
-    }
+    } finally { status.remove(); }
     const thought = reasoning();
     md = (thought ? `<think>${thought}</think>` : '') + report;
     await render(true);
-    status.remove();
 
     const used = this.usedSources(report, register, [], null);
     if (used.any) this.renderSources(a.wrap, used);

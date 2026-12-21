@@ -379,22 +379,28 @@ export class VaultTools {
     };
   }
 
-  async readNote({ path }) {
+  /** @param {{ path: string, start?: number }} args */
+  async readNote({ path, start }) {
     const f = this.requireFile(path);
     const kind = fileKind(f);
     if (kind === 'image') throw new Error(`${f.path} is an image; it can't be read as text.`);
     if (!kind) throw new Error(`${f.path} isn't a note, canvas, base or PDF.`);
-    let text = kind === 'note' ? await this.app.vault.read(f) : await this.plugin.readAsText(f, { ids: true, maxChars: 40000 });
-    if (kind === 'pdf' && !text) text = '(This PDF has no text layer — it is probably a scan, so its content cannot be read.)';
-    if (kind === 'canvas') text = `(Canvas; ids in [brackets].)\n\n${text}`;
-    if (kind === 'base') text = `(Base, YAML. Change it with save_base.)\n\n${text}`;
     // Keep one note from filling the whole context window of a local model.
     const ctx = Number(this.plugin.settings.numCtx) || 8192;
     const ollama = parseRef(this.plugin.settings.chatModel).pid === 'ollama';
     const max = ollama ? Math.max(3000, Math.min(20000, Math.floor(ctx * 1.4))) : 20000;
-    const body = text.length > max ? text.slice(0, max) + `\n…(truncated, ${text.length - max} more characters; ask the user to raise "Context window" in settings for longer notes)` : text;
-    const n = this.citations ? this.citations.add({ path: f.path, kind, text: body.slice(0, 4000), via: 'read' }) : null;
-    return { result: `${n ? `[${n}] ` : ''}Path: ${f.path}\n\n${body}`, action: { kind: 'read', label: `Read ${f.path}`, path: f.path } };
+    const asked = Math.max(0, Math.floor(Number(start) || 0));
+    // Of a PDF, only the pages up to the end of this part (and a bit, to know if there's more).
+    let text = kind === 'note' ? await this.app.vault.read(f) : await this.plugin.readAsText(f, { ids: true, maxChars: Math.max(40000, asked + max * 2) });
+    if (kind === 'pdf' && !text) text = '(This PDF has no text layer — it is probably a scan, so its content cannot be read.)';
+    const intro = kind === 'canvas' ? '(Canvas; ids in [brackets].)\n\n' : kind === 'base' ? '(Base, YAML. Change it with save_base.)\n\n' : '';
+    if (asked && asked >= text.length) throw new Error(`${f.path} has only ${text.length} characters.`);
+    const end = asked + max;
+    const part = text.slice(asked, end);
+    const body = intro + (asked ? `(From character ${asked})\n` : '') + part
+      + (end < text.length ? `\n…(cut off at character ${end}${kind === 'pdf' ? '' : ` of ${text.length}`}. For more, call read_note with start: ${end}.)` : '');
+    const n = this.citations ? this.citations.add({ path: f.path, kind, text: part.slice(0, 4000), via: 'read' }) : null;
+    return { result: `${n ? `[${n}] ` : ''}Path: ${f.path}\n\n${body}`, action: { kind: 'read', label: `Read ${f.path}${asked ? ' (continued)' : ''}`, path: f.path } };
   }
 
   listNotes({ folder }) {

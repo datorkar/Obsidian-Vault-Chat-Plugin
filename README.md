@@ -4,7 +4,7 @@ Chat with your whole Obsidian vault (notes, canvases and PDFs) using local model
 
 ## How it works
 1. Every Markdown note, canvas and PDF is split into chunks and embedded with an embedding model (local by default).
-2. The index is saved to `.obsidian/plugins/vault-chat-ollama/` (`index.json` for the text, `index.bin` for the vectors) and kept up to date as you edit.
+2. The index is saved to `.obsidian/plugins/vault-chat-ollama/` (in the `index` folder, as small files with the text and vectors of a few hundred excerpts each) and kept up to date as you edit.
 3. When you ask a question, the plugin finds the best chunks by meaning **and** by keywords (plus, optionally, what's in the open window) and sends them to your chat model, which answers with citations like [1]. Each [1] in the answer links to its source.
 
 ## Setup
@@ -47,7 +47,7 @@ The first index embeds every excerpt once; after that only what changed is redon
 
 Very large notes (long journals, logs, imported books) are handled too:
 - An edit only re-embeds the excerpts around it. Paragraphs without blank lines are split at sentence ends, so typing near the top of a long paragraph doesn't redo everything after it.
-- While you type, the index file is saved at most every 30 seconds (and when Obsidian closes), so a big vault doesn't make typing stutter.
+- While you type, the index is saved at most every 30 seconds (and when Obsidian closes), and only the parts with changed notes are written, so a big vault doesn't make typing stutter.
 - The first index of a huge note still has to embed all of it once: about one excerpt per 1,200 characters. The tips below make that faster.
 
 To make the first index faster:
@@ -57,7 +57,7 @@ To make the first index faster:
 - **Fewer, larger chunks** (for example 2000 characters) mean fewer excerpts to embed, at some cost to precision. Rebuild the index after changing it.
 - If Ollama runs on another machine, run indexing while that machine isn't busy with chat.
 
-The saved index is compact: vectors are stored as 8-bit numbers in `index.bin`, about a quarter of the size of full precision, with practically the same results (**Compact index** in settings switches to exact 32-bit vectors). An older `index.json` from version 1.25 or earlier is converted the first time it loads.
+The saved index is compact: vectors are 8-bit numbers, on disk and in memory, about a quarter of the size of full precision, with practically the same results (turn off **Compact index** in settings and rebuild for exact 32-bit vectors). A part damaged by a crash or a sync tool only costs the notes in it, which are indexed again. An index from before version 1.30 (`index.json` and `index.bin`) is converted the first time it loads, and those files are deleted once that's done.
 
 ## Canvases and PDFs
 - **Canvases** (on by default): text cards, group names, note cards, web links and connections ("Pi-hole → Server (runs on)") are indexed. With "Include open window" on, the open canvas is sent to the chat, along with images placed on it. With **Allow edits** on, the model can create canvases and add, edit, move, connect, disconnect and delete cards and groups (see the canvas tools below). Deleting a group removes only its frame; the cards stay.
@@ -95,11 +95,12 @@ The model can filter too: `search_vault` takes `folder`, `tag`, `after`, `before
 
 ### Mentioning notes and folders
 Type `@` in the chat box to pick a note or folder:
+The notes you opened or changed last come first.
 - `@[[Note]]` sends that note in full with your message (up to a share of the context budget), numbered as a source.
 - `@Folder/` limits the vault search to that folder.
 
 ## Saved chats
-Conversations are saved as you go (under the plugin folder, not in your notes). The **history** button in the chat panel lists them: search, reopen and continue a chat, rename it, save it as a note, or delete it. Reopened chats keep their sources and clickable citations. **Save chat as note** (the download button) writes the conversation as Markdown, with cited sources as links, into the folder set under **Chats** in settings (default `Vault Chat`). Turn saving off, or change how many chats are kept (default 200), in settings.
+Conversations are saved as you go (under the plugin folder, not in your notes). The **history** button in the chat panel lists them: search (titles and messages), reopen and continue a chat, rename it, save it as a note, or delete it. Reopened chats keep their sources and clickable citations, and the chat you had open is there again after a restart. **Save chat as note** (the download button) writes the conversation as Markdown, with cited sources as links, into the folder set under **Chats** in settings (default `Vault Chat`). Turn saving off, or change how many chats are kept (default 200), in settings.
 
 ## Working with selected text
 Select text in a note and right-click (or use the command palette):
@@ -156,7 +157,7 @@ Tick **Research** in the chat panel for questions that need more than one search
 4. **Condense.** Long notes for a sub-question become a short answer that keeps the [n] numbers.
 5. **Report.** With **Thinking** on, the model first thinks briefly (setting **Thinking before the report**: *Short* by default, about 450 tokens; *Off*; or *Full*, which can take many minutes on small models). In Short mode the plugin stops the reasoning at that budget and asks again without thinking, handing over what it reasoned so far. Then the model writes the report from those answers: a summary, a section per topic and open questions, with citations. **Sources** shows what was cited; pages that turned out irrelevant are under *Also provided, not used*. **Save as note** stores it in the **Research** folder, with the cited sources as links.
 
-No call needs more than a few thousand tokens, so a 2–4B model with a 16k window can do it, and it doesn't need tool support. A plan with 4 sub-questions and 3 pages each is about 20 model calls: a few minutes on a fast GPU, longer on a CPU. **Stop** ends it at any step. Settings → **Research** sets the number of sub-questions, pages and vault excerpts, and the folder.
+No call needs more than a few thousand tokens, so a 2–4B model with a 16k window can do it, and it doesn't need tool support. A plan with 4 sub-questions and 3 pages each is about 20 model calls: a few minutes on a fast GPU, longer on a CPU. **Stop** ends it at any step. A source whose model call fails twice is skipped. When a run is stopped or fails, **Write the report with what's found** makes the report from the notes so far. Settings → **Research** sets the number of sub-questions, pages and vault excerpts, and the folder.
 
 ## Images
 Optionally choose a **Vision model** in settings (e.g. `ollama pull gemma3:4b` or `qwen2.5vl:7b`, or a vision model on one of your other servers).
@@ -171,7 +172,7 @@ The reading tools always work (the web tools when **Web search** is on); the oth
 
 ### Reading
 - `search_vault(query, folder?, tag?, after?, before?, property?)` — Search notes, canvases and PDFs by meaning and keywords; returns paths and snippets. Optional filters narrow it down. Example: `{"query":"project deadlines","folder":"Work"}`
-- `read_note(path)` — Read a note, canvas (shows card ids), base (YAML) or PDF. Example: `{"path":"Projects/Plan.md"}`
+- `read_note(path, start?)` — Read a note, canvas (shows card ids), base (YAML) or PDF; `start` continues a long one. Example: `{"path":"Projects/Plan.md"}`
 - `list_notes(folder?)` — List the folders and files inside a folder. Example: `{"folder":"Projects"}`
 
 ### Web

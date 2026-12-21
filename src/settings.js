@@ -26,9 +26,12 @@ export class VaultChatSettingTab extends PluginSettingTab {
     this.plugin = plugin;
     this.refreshing = false;
     this.loadedOnce = false;
+    this.shown = false;
+    this.openSections = new Set(['Model providers', 'Models']);
   }
 
   hide() {
+    this.shown = false;
     // Load models again next time the settings tab is opened.
     this.loadedOnce = false;
   }
@@ -332,10 +335,35 @@ export class VaultChatSettingTab extends PluginSettingTab {
       }));
   }
 
+  /** Draw the page; when it was open already, at the same place and with the same sections open. */
   display() {
     const { containerEl } = this;
-    const p = this.plugin;
+    const top = this.shown ? containerEl.scrollTop : 0;
+    this.shown = true;
     containerEl.empty();
+    this.renderAll(containerEl);
+    this.foldSections(containerEl);
+    containerEl.scrollTop = top;
+  }
+
+  /** Put everything from each h3 up to the next one in a section that can be closed. */
+  foldSections(containerEl) {
+    let body = null;
+    for (const el of Array.from(containerEl.children)) {
+      if (el.tagName === 'H3') {
+        const name = el.textContent;
+        const box = containerEl.createEl('details', { cls: 'vco-section' });
+        containerEl.insertBefore(box, el);
+        box.open = this.openSections.has(name);
+        box.addEventListener('toggle', () => { if (box.open) this.openSections.add(name); else this.openSections.delete(name); });
+        box.createEl('summary').appendChild(el);
+        body = box.createDiv({ cls: 'vco-section-body' });
+      } else if (body) body.appendChild(el);
+    }
+  }
+
+  renderAll(containerEl) {
+    const p = this.plugin;
 
     const text = (name, desc, key, opts = {}) => textSetting(containerEl, p, name, desc, key, opts);
 

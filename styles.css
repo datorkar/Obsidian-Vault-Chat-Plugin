@@ -316,3 +316,24 @@ a.vco-cite { cursor: pointer; text-decoration: none; font-size: 0.85em; vertical
 
 /* Stop button in the indexing notice. */
 .vco-notice-stop { margin-top: 6px; font-size: var(--font-ui-smaller); }
+
+/* scrolled up: back to the newest message */
+.vco-root button.vco-jump {
+  position: absolute; top: -40px; left: 50%; transform: translateX(-50%); z-index: 10;
+  width: 30px; height: 30px; padding: 0; border-radius: 50%; justify-content: center;
+  color: var(--text-muted); background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border); box-shadow: var(--shadow-s);
+}
+.vco-root button.vco-jump:hover { color: var(--text-normal); }
+.vco-root button.vco-jump.vco-hidden { display: none; }
+.vco-jump svg { width: 16px; height: 16px; }
+
+.vco-history-snippet { font-size: var(--font-ui-smaller); color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* settings: sections that open and close */
+.vco-section { border-bottom: 1px solid var(--background-modifier-border); }
+.vco-section > summary { cursor: pointer; padding: 10px 0; color: var(--text-muted); }
+.vco-section > summary:hover { color: var(--text-normal); }
+.vco-section > summary > h3 { display: inline; margin: 0; color: var(--text-normal); }
+.vco-section-body { padding: 0 0 12px; }
+.vco-section-body > .setting-item:first-child { border-top: none; }

@@ -60,6 +60,20 @@ export function chatToMarkdown(chat) {
   return lines.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd() + '\n';
 }
 
+export const searchWords = (query) => String(query || '').toLowerCase().split(/\s+/).filter(Boolean);
+
+/** Everything said in a chat, without the model's reasoning. */
+function chatText(chat) {
+  return (chat.transcript || []).map((m) => String(m.text || '').replace(/<think>[\s\S]*?(<\/think>|$)/g, '')).join('\n').replace(/\s+/g, ' ');
+}
+
+function snippetAt(text, at) {
+  const lead = text.slice(Math.max(0, at - 40), at);
+  const from = at - (at > 40 ? lead.replace(/^\S*\s/, '') : lead).length; // from a whole word
+  const to = Math.min(text.length, at + 100);
+  return `${from ? '…' : ''}${text.slice(from, to).trim()}${to < text.length ? '…' : ''}`;
+}
+
 export class ChatStore {
   /** @param {any} plugin needs app.vault.adapter and manifest.dir */
   constructor(plugin) { this.plugin = plugin; }
@@ -83,6 +97,36 @@ export class ChatStore {
       console.warn('[vault-chat] chat list unreadable', e);
       return [];
     }
+  }
+
+  /**
+   * Chats whose title or messages contain every word of `query`, in the order of `chats`:
+   * { chat, snippet } with the text around the first word found in the messages ('' if the title
+   * has them all). Chats are read once and kept while this store lives.
+   */
+  async searchText(query, chats) {
+    const words = searchWords(query);
+    if (!words.length) return chats.map((chat) => ({ chat, snippet: '' }));
+    /** @type {Map<string, { updated: number, text: string }>} */
+    const texts = this.texts || (this.texts = new Map());
+    const todo = chats.filter((c) => { const t = texts.get(c.id); return !t || t.updated !== c.updated; });
+    const worker = async () => {
+      for (let c = todo.pop(); c; c = todo.pop()) {
+        let text = '';
+        try { text = chatText(await this.load(c.id)); } catch (_) { /* unreadable: only its title is searched */ }
+        texts.set(c.id, { updated: c.updated, text });
+      }
+    };
+    await Promise.all(Array.from({ length: 8 }, worker));
+    const out = [];
+    for (const chat of chats) {
+      const title = String(chat.title || '').toLowerCase();
+      const { text } = texts.get(chat.id) || { text: '' };
+      const lower = text.toLowerCase();
+      const inText = words.filter((w) => !title.includes(w));
+      if (inText.every((w) => lower.includes(w))) out.push({ chat, snippet: inText.length ? snippetAt(text, lower.indexOf(inText[0])) : '' });
+    }
+    return out;
   }
 
   async writeList(list) {

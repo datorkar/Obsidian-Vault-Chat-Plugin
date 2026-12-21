@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Faster
+- **The index is saved in small parts** (in the plugin's `index/` folder). Only parts with changed notes are written, so saving after an edit takes milliseconds instead of rewriting everything, and a crash while saving can't damage what was saved before. Your current index is converted on the first start, without embedding anything again. If you go back to an older version, it builds its index anew.
+- **A quarter of the memory for vectors**: they stay 8-bit numbers in memory too (setting **Compact index**, on by default).
+- Building the keyword index and loading the index hold up Obsidian much less.
+- Research loads the web pages of a sub-question at the same time, while the model takes notes.
+- The embedding model stays loaded in Ollama for as long as **Keep model loaded** says.
+
+### New
+- The chat you had open is there again after a restart.
+- **Research** continues when a single model call fails. After **Stop** or an error, **Write the report with what's found** uses the notes made so far.
+- **Esc** stops an answer, and a button jumps to the latest message when you've scrolled up.
+- Typing `@` lists the notes you opened or changed last first.
+- Chat history search also looks in the messages, and shows where it found your words.
+- Settings are in sections you can open and close, and the page no longer jumps to the top when a setting changes.
+- The model can read on in a long note (`read_note` has a `start` parameter), instead of only its beginning.
+
 ## 1.29.1
 
 ### Safer

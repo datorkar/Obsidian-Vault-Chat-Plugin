@@ -221,16 +221,22 @@ export class OllamaProvider {
     return caps;
   }
 
+  /** How long Ollama keeps a model loaded after a request, as a request field. */
+  keepAlive() {
+    const keep = Number(this.plugin.settings.keepAliveMinutes);
+    return Number.isFinite(keep) ? { keep_alive: keep < 0 ? -1 : `${Math.round(keep)}m` } : {};
+  }
+
   async embed(model, texts) {
     const res = await requestUrl({
       url: this.base + '/api/embed', method: 'POST', contentType: 'application/json',
-      body: JSON.stringify({ model, input: texts, truncate: true }), throw: false,
+      body: JSON.stringify({ model, input: texts, truncate: true, ...this.keepAlive() }), throw: false,
     });
     if (res.status === 404 && !/model/i.test(res.text || '')) {
       // Older Ollama without /api/embed: fall back to one-at-a-time endpoint.
       const out = [];
       for (const t of texts) {
-        const r = await requestUrl({ url: this.base + '/api/embeddings', method: 'POST', contentType: 'application/json', body: JSON.stringify({ model, prompt: t }), throw: false });
+        const r = await requestUrl({ url: this.base + '/api/embeddings', method: 'POST', contentType: 'application/json', body: JSON.stringify({ model, prompt: t, ...this.keepAlive() }), throw: false });
         if (r.status !== 200) throw new Error(`Embedding failed (${r.status}): ${r.text}`);
         out.push(r.json.embedding);
       }
@@ -272,8 +278,7 @@ export class OllamaProvider {
     if (think === false && /gpt-oss/i.test(model)) body.think = 'low';
     // Keeping the model loaded keeps its prompt cache: the unchanged start of the prompt
     // (instructions + tools + earlier messages) isn't processed again on the next message.
-    const keep = Number(this.plugin.settings.keepAliveMinutes);
-    if (Number.isFinite(keep)) body.keep_alive = keep < 0 ? -1 : `${Math.round(keep)}m`;
+    Object.assign(body, this.keepAlive());
     let out;
     try {
       out = await postJson(this.name, this.base + '/api/chat', {}, body, { signal, stream });

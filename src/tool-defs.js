@@ -44,7 +44,7 @@ export const READ_TOOLS = [
     property: Obj('Only notes whose properties match, e.g. {"status": "active"}'),
   }, ['query']), { query: 'project deadlines', folder: 'Work' }),
   withExample(tool('read_note', 'Read a note, canvas (shows card ids), base (YAML) or PDF', {
-    path: S('Vault path, e.g. "Projects/Plan.md"'),
+    path: S('Vault path, e.g. "Projects/Plan.md"'), start: I('Character to continue from, when the note was cut off'),
   }, ['path']), { path: 'Projects/Plan.md' }),
   withExample(tool('list_notes', 'List the folders and files inside a folder', {
     folder: S('Folder path; "" for the whole vault'),

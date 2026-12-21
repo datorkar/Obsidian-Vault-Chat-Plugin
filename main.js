@@ -732,7 +732,7 @@ var import_obsidian7 = require("obsidian");
 
 // src/constants.js
 var VIEW_TYPE = "vault-chat-ollama-view";
-var INDEX_VERSION = 2;
+var INDEX_VERSION = 3;
 var EMBED_BATCH = 32;
 var DEFAULT_SYSTEM_PROMPT = "Answer questions about the user's Obsidian vault. Excerpts and tool results are numbered like [1]; after each statement that uses one, cite its number. Only cite what you actually used. If they don't contain the answer, say so, then answer from general knowledge if useful, saying which is which. Use Markdown.";
 var OLD_DEFAULT_PROMPTS = [
@@ -763,7 +763,7 @@ var DEFAULT_SETTINGS = {
   // optional reranking model, applied to the best candidates
   rerankCandidates: 30,
   indexQuantize: "int8",
-  // how vectors are saved: 'int8' (4× smaller) or 'f32' (exact)
+  // how vectors are kept, in memory and on disk: 'int8' (4× smaller) or 'f32' (exact)
   maxContextChars: 12e3,
   relevance: "balanced",
   // 'strict' | 'balanced' | 'off': only send excerpts that stand out for this question
@@ -1479,18 +1479,23 @@ var _OllamaProvider = class _OllamaProvider {
     this.capsCache.set(key, caps);
     return caps;
   }
+  /** How long Ollama keeps a model loaded after a request, as a request field. */
+  keepAlive() {
+    const keep = Number(this.plugin.settings.keepAliveMinutes);
+    return Number.isFinite(keep) ? { keep_alive: keep < 0 ? -1 : `${Math.round(keep)}m` } : {};
+  }
   async embed(model, texts) {
     const res = await (0, import_obsidian2.requestUrl)({
       url: this.base + "/api/embed",
       method: "POST",
       contentType: "application/json",
-      body: JSON.stringify({ model, input: texts, truncate: true }),
+      body: JSON.stringify({ model, input: texts, truncate: true, ...this.keepAlive() }),
       throw: false
     });
     if (res.status === 404 && !/model/i.test(res.text || "")) {
       const out = [];
       for (const t of texts) {
-        const r = await (0, import_obsidian2.requestUrl)({ url: this.base + "/api/embeddings", method: "POST", contentType: "application/json", body: JSON.stringify({ model, prompt: t }), throw: false });
+        const r = await (0, import_obsidian2.requestUrl)({ url: this.base + "/api/embeddings", method: "POST", contentType: "application/json", body: JSON.stringify({ model, prompt: t, ...this.keepAlive() }), throw: false });
         if (r.status !== 200) throw new Error(`Embedding failed (${r.status}): ${r.text}`);
         out.push(r.json.embedding);
       }
@@ -1530,8 +1535,7 @@ var _OllamaProvider = class _OllamaProvider {
     if (tools && tools.length) body.tools = tools;
     if (typeof think === "boolean") body.think = think;
     if (think === false && /gpt-oss/i.test(model)) body.think = "low";
-    const keep = Number(this.plugin.settings.keepAliveMinutes);
-    if (Number.isFinite(keep)) body.keep_alive = keep < 0 ? -1 : `${Math.round(keep)}m`;
+    Object.assign(body, this.keepAlive());
     let out;
     try {
       out = await postJson(this.name, this.base + "/api/chat", {}, body, { signal, stream });
@@ -2605,7 +2609,8 @@ var READ_TOOLS = [
     property: Obj('Only notes whose properties match, e.g. {"status": "active"}')
   }, ["query"]), { query: "project deadlines", folder: "Work" }),
   withExample(tool("read_note", "Read a note, canvas (shows card ids), base (YAML) or PDF", {
-    path: S('Vault path, e.g. "Projects/Plan.md"')
+    path: S('Vault path, e.g. "Projects/Plan.md"'),
+    start: I("Character to continue from, when the note was cut off")
   }, ["path"]), { path: "Projects/Plan.md" }),
   withExample(tool("list_notes", "List the folders and files inside a folder", {
     folder: S('Folder path; "" for the whole vault')
@@ -2907,24 +2912,31 @@ var _ChatHistoryModal = class _ChatHistoryModal extends import_obsidian4.Modal {
     const search = contentEl.createEl("input", { type: "search", cls: "vco-history-search", attr: { placeholder: "Search chats\u2026" } });
     this.listEl = contentEl.createDiv({ cls: "vco-history-list" });
     this.chats = await this.plugin.chats.list();
-    search.oninput = () => this.render(search.value);
-    this.render("");
+    let timer = null;
+    search.oninput = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => this.render(search.value), 120);
+    };
+    await this.render("");
     search.focus();
   }
-  render(q) {
+  /** List the chats that match, by title and by what was said in them. */
+  async render(q) {
     const el = this.listEl;
+    this.query = q;
+    const list = await this.plugin.chats.searchText(q, this.chats);
+    if (this.query !== q) return;
     el.empty();
-    const words = String(q || "").toLowerCase().split(/\s+/).filter(Boolean);
-    const list = this.chats.filter((c) => words.every((w) => String(c.title || "").toLowerCase().includes(w)));
     if (!list.length) {
       el.createDiv({ cls: "vco-modal-note", text: this.chats.length ? "No chats match." : "No saved chats yet." });
       return;
     }
-    for (const c of list) {
+    for (const { chat: c, snippet } of list) {
       const row = el.createDiv({ cls: `vco-history-row${c.id === this.view.chatId ? " is-current" : ""}` });
       const main = row.createDiv({ cls: "vco-history-main" });
       main.createDiv({ cls: "vco-history-title", text: c.title || "Untitled chat" });
       main.createDiv({ cls: "vco-history-meta", text: `${new Date(c.updated || c.created || 0).toLocaleString()} \xB7 ${c.turns || 0} question${c.turns === 1 ? "" : "s"}` });
+      if (snippet) main.createDiv({ cls: "vco-history-snippet", text: snippet });
       main.onclick = async () => {
         try {
           await this.view.loadChat(c.id);
@@ -3113,6 +3125,362 @@ ${this.result}`, this.to);
 };
 __name(_RewriteModal, "RewriteModal");
 var RewriteModal = _RewriteModal;
+
+// src/index-store.js
+var SHARD_CHUNKS = 500;
+var SHARD_MAGIC = 827540310;
+var LEGACY_MAGIC = 826884950;
+var HEADER = 32;
+function breather(ms = 12) {
+  let t = performance.now();
+  return async () => {
+    if (performance.now() - t < ms) return false;
+    await new Promise((r) => setTimeout(r, 0));
+    t = performance.now();
+    return true;
+  };
+}
+__name(breather, "breather");
+function quantizeVec(v) {
+  if (v instanceof Int8Array) return v;
+  let max = 0;
+  for (let i = 0; i < v.length; i++) {
+    const a = Math.abs(v[i]);
+    if (a > max) max = a;
+  }
+  const k = max > 0 ? 127 / max : 0;
+  const out = new Int8Array(v.length);
+  for (let i = 0; i < v.length; i++) out[i] = Math.round(v[i] * k);
+  return out;
+}
+__name(quantizeVec, "quantizeVec");
+function invNorm(v) {
+  let n = 0;
+  for (let i = 0; i < v.length; i++) n += v[i] * v[i];
+  return n > 0 ? 1 / Math.sqrt(n) : 0;
+}
+__name(invNorm, "invNorm");
+function toF32(v) {
+  if (v instanceof Float32Array) return v;
+  const k = invNorm(v);
+  return Float32Array.from(v, (x) => x * k);
+}
+__name(toF32, "toF32");
+function encodeShard(entries, { model, dims, quant, token }) {
+  const files = [];
+  const vecs = [];
+  for (const [path, f] of entries) {
+    const chunks = f.chunks.filter((c) => c.vec && c.vec.length);
+    for (const c of chunks) {
+      if (c.vec.length !== dims) throw new Error("The index has vectors of different sizes; rebuild it from scratch.");
+      vecs.push(c.vec);
+    }
+    files.push([path, {
+      mtime: f.mtime,
+      kind: f.kind || "note",
+      noText: f.noText || void 0,
+      quick: f.quick || void 0,
+      chunks: chunks.map((c) => ({ heading: c.heading, text: c.text }))
+    }]);
+  }
+  const json = new TextEncoder().encode(JSON.stringify({ model, files }));
+  const int8 = quant !== "f32";
+  const vecBytes = vecs.length * dims * (int8 ? 1 : 4);
+  const buf = new ArrayBuffer(HEADER + json.length + vecBytes + 4);
+  const dv = new DataView(buf);
+  [SHARD_MAGIC, int8 ? 1 : 0, vecs.length, dims, json.length, token >>> 0].forEach((x, i) => dv.setUint32(i * 4, x, true));
+  new Uint8Array(buf, HEADER, json.length).set(json);
+  const at = HEADER + json.length;
+  if (int8) {
+    const out = new Int8Array(buf, at, vecBytes);
+    vecs.forEach((v, r) => out.set(quantizeVec(v), r * dims));
+  } else {
+    const all = new Float32Array(vecs.length * dims);
+    vecs.forEach((v, r) => all.set(toF32(v), r * dims));
+    new Uint8Array(buf, at, vecBytes).set(new Uint8Array(all.buffer));
+  }
+  dv.setUint32(at + vecBytes, token >>> 0, true);
+  return buf;
+}
+__name(encodeShard, "encodeShard");
+function rowsOf(all, rows, dims) {
+  return Array.from({ length: rows }, (_, r) => all.subarray(r * dims, (r + 1) * dims));
+}
+__name(rowsOf, "rowsOf");
+function decodeShard(buf) {
+  if (!buf || buf.byteLength < HEADER + 4) throw new Error("truncated");
+  const dv = new DataView(buf);
+  const [magic, int8, rows, dims, jsonLen, token] = [0, 1, 2, 3, 4, 5].map((i) => dv.getUint32(i * 4, true));
+  if (magic !== SHARD_MAGIC) throw new Error("unknown format");
+  const at = HEADER + jsonLen;
+  const vecBytes = rows * dims * (int8 ? 1 : 4);
+  if (buf.byteLength !== at + vecBytes + 4 || dv.getUint32(at + vecBytes, true) !== token) throw new Error("truncated");
+  const { model, files } = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, HEADER, jsonLen)));
+  const bytes = buf.slice(at, at + vecBytes);
+  const vecs = rowsOf(int8 ? new Int8Array(bytes) : new Float32Array(bytes), rows, dims);
+  const entries = withVectors(files, vecs);
+  return { model, entries };
+}
+__name(decodeShard, "decodeShard");
+function withVectors(files, vecs) {
+  let r = 0;
+  const entries = files.map(([path, f]) => (
+    /** @type {[string, any]} */
+    [path, {
+      mtime: f.mtime,
+      kind: f.kind || "note",
+      noText: !!f.noText,
+      quick: !!f.quick,
+      chunks: f.chunks.map((c) => ({ heading: c.heading, text: c.text, vec: vecs ? vecs[r++] : b64ToF32(c.vec) }))
+    }]
+  ));
+  if (vecs && r !== vecs.length) throw new Error(`${vecs.length} vectors for ${r} chunks`);
+  return entries;
+}
+__name(withVectors, "withVectors");
+function decodeLegacyVectors(buf) {
+  if (!buf || buf.byteLength < 24) throw new Error("index.bin is empty or truncated");
+  const dv = new DataView(buf);
+  if (dv.getUint32(0, true) !== LEGACY_MAGIC) throw new Error("index.bin has an unknown format");
+  const rows = dv.getUint32(4, true);
+  const dims = dv.getUint32(8, true);
+  const int8 = dv.getUint32(12, true) === 1;
+  const at = 24 + (int8 ? rows * 4 : 0);
+  const end = at + rows * dims * (int8 ? 1 : 4);
+  if (buf.byteLength < end) throw new Error("index.bin is truncated");
+  const bytes = buf.slice(at, end);
+  return { rows: rowsOf(int8 ? new Int8Array(bytes) : new Float32Array(bytes), rows, dims), token: dv.getUint32(16, true) };
+}
+__name(decodeLegacyVectors, "decodeLegacyVectors");
+function planShards(shards, files, { size = SHARD_CHUNKS, all = false } = {}) {
+  const out = /* @__PURE__ */ new Map();
+  const count = /* @__PURE__ */ new Map();
+  const weight = /* @__PURE__ */ __name((f) => Math.max(1, f.chunks.length), "weight");
+  const placed = /* @__PURE__ */ new Set();
+  const loose = [];
+  for (const { entries } of shards.values()) for (const [p, e] of entries) if (files[p] === e) placed.add(p);
+  const seen = /* @__PURE__ */ new Set();
+  for (const [id2, { entries }] of shards) {
+    const next = /* @__PURE__ */ new Map();
+    let n = 0;
+    let changed = all;
+    for (const [p, e] of entries) {
+      const now = files[p] || null;
+      if (!now || seen.has(p) || now !== e && placed.has(p)) {
+        changed = true;
+        continue;
+      }
+      seen.add(p);
+      if (n >= size * 2) {
+        loose.push(p);
+        changed = true;
+        continue;
+      }
+      if (now !== e) changed = true;
+      next.set(p, now);
+      n += weight(now);
+    }
+    count.set(id2, n);
+    if (changed) out.set(id2, next);
+  }
+  for (const p of Object.keys(files)) if (!seen.has(p)) loose.push(p);
+  const room = [...count].filter(([, n]) => n < size).map(([id2]) => id2).sort((a, b) => (out.has(a) ? 1 : 0) - (out.has(b) ? 1 : 0));
+  let id = room.pop();
+  let maxId = Math.max(0, ...shards.keys());
+  for (const p of loose) {
+    while (id !== void 0 && count.get(id) >= size) id = room.pop();
+    if (id === void 0) {
+      id = ++maxId;
+      count.set(id, 0);
+      out.set(id, /* @__PURE__ */ new Map());
+    }
+    if (!out.has(id)) out.set(id, new Map(shards.get(id).entries));
+    out.get(id).set(p, files[p]);
+    count.set(id, count.get(id) + weight(files[p]));
+  }
+  return out;
+}
+__name(planShards, "planShards");
+var _IndexStore = class _IndexStore {
+  /** @param {any} adapter Obsidian's DataAdapter @param {string} dir the plugin's folder */
+  constructor(adapter, dir) {
+    this.adapter = adapter;
+    this.dir = `${dir}/index`;
+    this.legacyJson = `${dir}/index.json`;
+    this.legacyBin = `${dir}/index.bin`;
+    this.reset();
+  }
+  reset() {
+    this.shards = /* @__PURE__ */ new Map();
+    this.trash = /* @__PURE__ */ new Set();
+    this.seq = 0;
+    this.head = "";
+    this.headName = "";
+    this.model = null;
+    this.quant = null;
+  }
+  /** The saved index as { embedModel, imageDescs, files, migrate }, or null if there is none. */
+  async load() {
+    this.reset();
+    const found = await this.loadShards();
+    if (found) {
+      for (const p of [this.legacyJson, this.legacyBin]) if (await this.adapter.exists(p)) this.trash.add(p);
+      return found;
+    }
+    return this.loadLegacy();
+  }
+  async loadShards() {
+    if (!await this.adapter.exists(this.dir)) return null;
+    const { files: names } = await this.adapter.list(this.dir);
+    const versions = /* @__PURE__ */ new Map();
+    const heads = [];
+    for (const name of names) {
+      const m = /\/(?:s(\d+)|head)-(\d+)\.(?:bin|json)$/.exec(name);
+      if (!m) continue;
+      const seq = Number(m[2]);
+      this.seq = Math.max(this.seq, seq);
+      if (m[1] === void 0) heads.push({ seq, name });
+      else {
+        const id = Number(m[1]);
+        versions.set(id, [...versions.get(id) || [], { seq, name }]);
+      }
+    }
+    const newest = /* @__PURE__ */ __name((a, b) => b.seq - a.seq, "newest");
+    let head = null;
+    for (const { name } of heads.sort(newest)) {
+      if (head) {
+        this.trash.add(name);
+        continue;
+      }
+      try {
+        const text = await this.adapter.read(name);
+        head = JSON.parse(text);
+        this.head = text;
+        this.headName = name;
+      } catch (e) {
+        console.warn(`[vault-chat] ${name} is damaged, skipping it`, e);
+        this.trash.add(name);
+      }
+    }
+    if (!head && (!versions.size || await this.adapter.exists(this.legacyJson))) {
+      for (const list of versions.values()) for (const v of list) this.trash.add(v.name);
+      return null;
+    }
+    const rest = breather();
+    const loaded = [];
+    const queue = [...versions];
+    const worker = /* @__PURE__ */ __name(async () => {
+      for (let next = queue.pop(); next; next = queue.pop()) {
+        const [id, list] = next;
+        let ok = false;
+        for (const { seq, name } of list.sort(newest)) {
+          if (ok) {
+            this.trash.add(name);
+            continue;
+          }
+          try {
+            const { model, entries } = decodeShard(await this.adapter.readBinary(name));
+            if (head && model !== head.embedModel) {
+              this.trash.add(name);
+              continue;
+            }
+            loaded.push({ id, seq, name, model, entries });
+            ok = true;
+          } catch (e) {
+            console.warn(`[vault-chat] ${name} is damaged, its notes will be indexed again`, e);
+            this.trash.add(name);
+          }
+          await rest();
+        }
+      }
+    }, "worker");
+    await Promise.all([1, 2, 3, 4].map(worker));
+    loaded.sort(newest);
+    const embedModel = head ? head.embedModel : loaded.length ? loaded[0].model : "";
+    const files = {};
+    for (const { id, name, model, entries } of loaded) {
+      if (model !== embedModel) {
+        this.trash.add(name);
+        continue;
+      }
+      this.shards.set(id, { name, entries: new Map(entries) });
+      for (const [p, e] of entries) if (!(p in files)) files[p] = e;
+    }
+    this.model = embedModel;
+    this.quant = head ? head.quant : null;
+    return { embedModel, imageDescs: head && head.imageDescs || {}, files, migrate: false };
+  }
+  /** Version 1 (index.json with base64 vectors) and version 2 (index.json + index.bin). */
+  async loadLegacy() {
+    const { adapter } = this;
+    if (!await adapter.exists(this.legacyJson)) return null;
+    const raw = JSON.parse(await adapter.read(this.legacyJson));
+    let vecs = null;
+    if (raw.version === 2) {
+      if (!await adapter.exists(this.legacyBin)) throw new Error("index.bin is missing");
+      const bin = decodeLegacyVectors(await adapter.readBinary(this.legacyBin));
+      if (bin.token !== raw.token) throw new Error("index.json and index.bin are from different saves");
+      vecs = bin.rows;
+    } else if (raw.version !== 1) return null;
+    const files = Object.fromEntries(withVectors(Object.entries(raw.files || {}), vecs));
+    return { embedModel: raw.embedModel, imageDescs: raw.imageDescs || {}, files, migrate: true };
+  }
+  /**
+   * Write what changed since the last save. One call at a time (see VaultChatPlugin.saveIndex).
+   * Returns the number of shards written.
+   * @param {{ embedModel: string, imageDescs?: any, files: Record<string, any> }} index
+   * @param {string} quant 'int8' | 'f32'
+   */
+  async save(index, quant) {
+    const { embedModel } = index;
+    let dims = 0;
+    for (const f of Object.values(index.files)) {
+      const c = f.chunks.find((x) => x.vec && x.vec.length);
+      if (!c) continue;
+      if (!dims) dims = c.vec.length;
+      if (c.vec.length !== dims) throw new Error("The index has vectors of different sizes; rebuild it from scratch.");
+    }
+    const plan = planShards(this.shards, index.files, { all: this.model !== embedModel || this.quant !== quant });
+    const head = JSON.stringify({ version: 3, embedModel, quant, imageDescs: index.imageDescs || {} });
+    if (!await this.adapter.exists(this.dir)) await this.adapter.mkdir(this.dir);
+    const seq = ++this.seq;
+    const rest = breather();
+    let written = 0;
+    for (const [id, entries] of plan) {
+      const old = this.shards.get(id);
+      if (entries.size) {
+        const name = `${this.dir}/s${id}-${seq}.bin`;
+        const token = Math.floor(Math.random() * 4294967295);
+        await this.adapter.writeBinary(name, encodeShard([...entries], { model: embedModel, dims, quant, token }));
+        this.shards.set(id, { name, entries });
+        written++;
+      } else this.shards.delete(id);
+      if (old) this.trash.add(old.name);
+      await rest();
+    }
+    if (head !== this.head) {
+      const name = `${this.dir}/head-${seq}.json`;
+      await this.adapter.write(name, head);
+      if (this.headName) this.trash.add(this.headName);
+      this.head = head;
+      this.headName = name;
+    }
+    this.model = embedModel;
+    this.quant = quant;
+    for (const p of [this.legacyJson, this.legacyBin]) if (await this.adapter.exists(p)) this.trash.add(p);
+    for (const name of [...this.trash]) {
+      try {
+        if (await this.adapter.exists(name)) await this.adapter.remove(name);
+        this.trash.delete(name);
+      } catch (e) {
+        console.warn(`[vault-chat] could not delete ${name}`, e);
+      }
+    }
+    return written;
+  }
+};
+__name(_IndexStore, "IndexStore");
+var IndexStore = _IndexStore;
 
 // src/search.js
 function fold(s) {
@@ -3315,26 +3683,20 @@ var _Bm25Index = class _Bm25Index {
   }
   /**
    * Bring the index in line with `keys` (adding missing ones with textOf(key), dropping the rest)
-   * and set the score order. Yields to the UI every `slice` added documents when `yieldFn` is
-   * given, so a first build of a large vault doesn't freeze anything. Returns false if `isStale()`
-   * became true meanwhile (a newer sync will follow).
-   */
-  /**
+   * and set the score order. `rest` is awaited after each added document and gives the UI a turn
+   * when it's time (see breather; it returns true if it did). Returns false if `isStale()` became
+   * true meanwhile (a newer sync will follow).
    * @param {any[]} keys
    * @param {(key: any) => string} textOf
-   * @param {{ yieldFn?: (() => Promise<any>) | null, slice?: number, isStale?: () => boolean }} [opts]
+   * @param {{ rest?: (() => Promise<boolean>) | null, isStale?: () => boolean }} [opts]
    */
-  async sync(keys, textOf, { yieldFn = null, slice = 1e3, isStale = /* @__PURE__ */ __name(() => false, "isStale") } = {}) {
+  async sync(keys, textOf, { rest = null, isStale = /* @__PURE__ */ __name(() => false, "isStale") } = {}) {
     const want = new Set(keys);
     for (const k of [...this.slotOf.keys()]) if (!want.has(k)) this.remove(k);
-    let added = 0;
     for (const k of keys) {
       if (this.slotOf.has(k)) continue;
       this.add(k, textOf(k));
-      if (yieldFn && ++added % slice === 0) {
-        await yieldFn();
-        if (isStale()) return false;
-      }
+      if (rest && await rest() && isStale()) return false;
     }
     this.setOrder(keys);
     return true;
@@ -3342,23 +3704,48 @@ var _Bm25Index = class _Bm25Index {
 };
 __name(_Bm25Index, "Bm25Index");
 var Bm25Index = _Bm25Index;
-function scoreVectors(q, vecs, mask) {
+function dotF32(q, v, n) {
+  let a = 0;
+  let b = 0;
+  let c = 0;
+  let d = 0;
+  let i = 0;
+  for (; i + 3 < n; i += 4) {
+    a += q[i] * v[i];
+    b += q[i + 1] * v[i + 1];
+    c += q[i + 2] * v[i + 2];
+    d += q[i + 3] * v[i + 3];
+  }
+  for (; i < n; i++) a += q[i] * v[i];
+  return a + b + c + d;
+}
+__name(dotF32, "dotF32");
+function dotI8(q, v, n) {
+  let a = 0;
+  let b = 0;
+  let c = 0;
+  let d = 0;
+  let i = 0;
+  for (; i + 3 < n; i += 4) {
+    a += q[i] * v[i];
+    b += q[i + 1] * v[i + 1];
+    c += q[i + 2] * v[i + 2];
+    d += q[i + 3] * v[i + 3];
+  }
+  for (; i < n; i++) a += q[i] * v[i];
+  return a + b + c + d;
+}
+__name(dotI8, "dotI8");
+function scoreVectors(q, vecs, mask, inv) {
   const out = new Float32Array(vecs.length);
-  const len = q.length;
   for (let r = 0; r < vecs.length; r++) {
-    if (mask && !mask[r]) {
-      out[r] = -Infinity;
-      continue;
-    }
     const v = vecs[r];
-    if (!v) {
+    if (mask && !mask[r] || !v) {
       out[r] = -Infinity;
       continue;
     }
-    let s = 0;
-    const n = Math.min(len, v.length);
-    for (let i = 0; i < n; i++) s += q[i] * v[i];
-    out[r] = s;
+    const n = Math.min(q.length, v.length);
+    out[r] = v instanceof Int8Array ? dotI8(q, v, n) * (inv ? inv[r] : invNorm(v)) : dotF32(q, v, n);
   }
   return out;
 }
@@ -3580,76 +3967,6 @@ function fuseRankings({ vec, kw, relevance = "off", kwWeight = 1, limit = 50, pa
   return { ids, fused, stats };
 }
 __name(fuseRankings, "fuseRankings");
-var MAGIC = 826884950;
-function encodeVectors(vecs, dims, quant, token) {
-  const rows = vecs.length;
-  const header = 24;
-  const isInt8 = quant === "int8";
-  const size = header + (isInt8 ? rows * 4 + rows * dims : rows * dims * 4);
-  const buf = new ArrayBuffer(Math.ceil(size / 4) * 4);
-  const dv = new DataView(buf);
-  dv.setUint32(0, MAGIC, true);
-  dv.setUint32(4, rows, true);
-  dv.setUint32(8, dims, true);
-  dv.setUint32(12, isInt8 ? 1 : 0, true);
-  dv.setUint32(16, token >>> 0, true);
-  if (isInt8) {
-    const scales = new Float32Array(buf, header, rows);
-    const data = new Int8Array(buf, header + rows * 4, rows * dims);
-    for (let r = 0; r < rows; r++) {
-      const v = vecs[r];
-      let max = 0;
-      for (let i = 0; i < dims; i++) {
-        const a = Math.abs(v[i] || 0);
-        if (a > max) max = a;
-      }
-      const scale = max / 127 || 1;
-      scales[r] = scale;
-      const o = r * dims;
-      for (let i = 0; i < dims; i++) data[o + i] = Math.max(-127, Math.min(127, Math.round((v[i] || 0) / scale)));
-    }
-  } else {
-    const data = new Float32Array(buf, header, rows * dims);
-    for (let r = 0; r < rows; r++) data.set(vecs[r].subarray ? vecs[r].subarray(0, dims) : vecs[r].slice(0, dims), r * dims);
-  }
-  return buf;
-}
-__name(encodeVectors, "encodeVectors");
-function decodeVectors(buf) {
-  if (!buf || buf.byteLength < 24) throw new Error("index.bin is empty or truncated");
-  const dv = new DataView(buf);
-  if (dv.getUint32(0, true) !== MAGIC) throw new Error("index.bin has an unknown format");
-  const rows = dv.getUint32(4, true);
-  const dims = dv.getUint32(8, true);
-  const isInt8 = dv.getUint32(12, true) === 1;
-  const token = dv.getUint32(16, true);
-  const header = 24;
-  const need = header + (isInt8 ? rows * 4 + rows * dims : rows * dims * 4);
-  if (buf.byteLength < need) throw new Error("index.bin is truncated");
-  const all = new Float32Array(rows * dims);
-  if (isInt8) {
-    const scales = new Float32Array(buf, header, rows);
-    const data = new Int8Array(buf, header + rows * 4, rows * dims);
-    for (let r = 0; r < rows; r++) {
-      const s = scales[r];
-      const o = r * dims;
-      let n = 0;
-      for (let i = 0; i < dims; i++) {
-        const x = data[o + i] * s;
-        all[o + i] = x;
-        n += x * x;
-      }
-      n = Math.sqrt(n) || 1;
-      if (Math.abs(n - 1) > 1e-6) for (let i = 0; i < dims; i++) all[o + i] /= n;
-    }
-  } else {
-    all.set(new Float32Array(buf, header, rows * dims));
-  }
-  const out = new Array(rows);
-  for (let r = 0; r < rows; r++) out[r] = all.subarray(r * dims, (r + 1) * dims);
-  return { rows: out, dims, quant: isInt8 ? "int8" : "f32", token };
-}
-__name(decodeVectors, "decodeVectors");
 
 // src/web-safety.js
 function urlKey(url) {
@@ -4418,28 +4735,29 @@ ${part}${more}${picText}`,
       action: { kind: "read", label: `Read ${type === "application/pdf" ? "PDF" : "web page"} ${host}${title ? ` (\u201C${title.slice(0, 60)}\u201D)` : ""}` }
     };
   }
-  async readNote({ path }) {
+  /** @param {{ path: string, start?: number }} args */
+  async readNote({ path, start }) {
     const f = this.requireFile(path);
     const kind = fileKind(f);
     if (kind === "image") throw new Error(`${f.path} is an image; it can't be read as text.`);
     if (!kind) throw new Error(`${f.path} isn't a note, canvas, base or PDF.`);
-    let text = kind === "note" ? await this.app.vault.read(f) : await this.plugin.readAsText(f, { ids: true, maxChars: 4e4 });
-    if (kind === "pdf" && !text) text = "(This PDF has no text layer \u2014 it is probably a scan, so its content cannot be read.)";
-    if (kind === "canvas") text = `(Canvas; ids in [brackets].)
-
-${text}`;
-    if (kind === "base") text = `(Base, YAML. Change it with save_base.)
-
-${text}`;
     const ctx = Number(this.plugin.settings.numCtx) || 8192;
     const ollama = parseRef(this.plugin.settings.chatModel).pid === "ollama";
     const max = ollama ? Math.max(3e3, Math.min(2e4, Math.floor(ctx * 1.4))) : 2e4;
-    const body = text.length > max ? text.slice(0, max) + `
-\u2026(truncated, ${text.length - max} more characters; ask the user to raise "Context window" in settings for longer notes)` : text;
-    const n = this.citations ? this.citations.add({ path: f.path, kind, text: body.slice(0, 4e3), via: "read" }) : null;
+    const asked = Math.max(0, Math.floor(Number(start) || 0));
+    let text = kind === "note" ? await this.app.vault.read(f) : await this.plugin.readAsText(f, { ids: true, maxChars: Math.max(4e4, asked + max * 2) });
+    if (kind === "pdf" && !text) text = "(This PDF has no text layer \u2014 it is probably a scan, so its content cannot be read.)";
+    const intro = kind === "canvas" ? "(Canvas; ids in [brackets].)\n\n" : kind === "base" ? "(Base, YAML. Change it with save_base.)\n\n" : "";
+    if (asked && asked >= text.length) throw new Error(`${f.path} has only ${text.length} characters.`);
+    const end = asked + max;
+    const part = text.slice(asked, end);
+    const body = intro + (asked ? `(From character ${asked})
+` : "") + part + (end < text.length ? `
+\u2026(cut off at character ${end}${kind === "pdf" ? "" : ` of ${text.length}`}. For more, call read_note with start: ${end}.)` : "");
+    const n = this.citations ? this.citations.add({ path: f.path, kind, text: part.slice(0, 4e3), via: "read" }) : null;
     return { result: `${n ? `[${n}] ` : ""}Path: ${f.path}
 
-${body}`, action: { kind: "read", label: `Read ${f.path}`, path: f.path } };
+${body}`, action: { kind: "read", label: `Read ${f.path}${asked ? " (continued)" : ""}`, path: f.path } };
   }
   listNotes({ folder }) {
     const dir = String(folder || "").trim().replace(/^\/+|\/+$/g, "");
@@ -5272,6 +5590,18 @@ function chatToMarkdown(chat) {
   return lines.join("\n").replace(/\n{3,}/g, "\n\n").trimEnd() + "\n";
 }
 __name(chatToMarkdown, "chatToMarkdown");
+var searchWords = /* @__PURE__ */ __name((query) => String(query || "").toLowerCase().split(/\s+/).filter(Boolean), "searchWords");
+function chatText(chat) {
+  return (chat.transcript || []).map((m) => String(m.text || "").replace(/<think>[\s\S]*?(<\/think>|$)/g, "")).join("\n").replace(/\s+/g, " ");
+}
+__name(chatText, "chatText");
+function snippetAt(text, at) {
+  const lead = text.slice(Math.max(0, at - 40), at);
+  const from = at - (at > 40 ? lead.replace(/^\S*\s/, "") : lead).length;
+  const to = Math.min(text.length, at + 100);
+  return `${from ? "\u2026" : ""}${text.slice(from, to).trim()}${to < text.length ? "\u2026" : ""}`;
+}
+__name(snippetAt, "snippetAt");
 var _ChatStore = class _ChatStore {
   /** @param {any} plugin needs app.vault.adapter and manifest.dir */
   constructor(plugin) {
@@ -5302,6 +5632,40 @@ var _ChatStore = class _ChatStore {
       console.warn("[vault-chat] chat list unreadable", e);
       return [];
     }
+  }
+  /**
+   * Chats whose title or messages contain every word of `query`, in the order of `chats`:
+   * { chat, snippet } with the text around the first word found in the messages ('' if the title
+   * has them all). Chats are read once and kept while this store lives.
+   */
+  async searchText(query, chats) {
+    const words = searchWords(query);
+    if (!words.length) return chats.map((chat) => ({ chat, snippet: "" }));
+    const texts = this.texts || (this.texts = /* @__PURE__ */ new Map());
+    const todo = chats.filter((c) => {
+      const t = texts.get(c.id);
+      return !t || t.updated !== c.updated;
+    });
+    const worker = /* @__PURE__ */ __name(async () => {
+      for (let c = todo.pop(); c; c = todo.pop()) {
+        let text = "";
+        try {
+          text = chatText(await this.load(c.id));
+        } catch (_) {
+        }
+        texts.set(c.id, { updated: c.updated, text });
+      }
+    }, "worker");
+    await Promise.all(Array.from({ length: 8 }, worker));
+    const out = [];
+    for (const chat of chats) {
+      const title = String(chat.title || "").toLowerCase();
+      const { text } = texts.get(chat.id) || { text: "" };
+      const lower = text.toLowerCase();
+      const inText = words.filter((w) => !title.includes(w));
+      if (inText.every((w) => lower.includes(w))) out.push({ chat, snippet: inText.length ? snippetAt(text, lower.indexOf(inText[0])) : "" });
+    }
+    return out;
   }
   async writeList(list) {
     await this.ensureDir();
@@ -5467,6 +5831,27 @@ var _ChatView = class _ChatView extends import_obsidian7.ItemView {
   getIcon() {
     return "message-square";
   }
+  /** Kept in Obsidian's workspace layout, so the chat on screen is there again after a restart. */
+  getState() {
+    return Object.assign({}, super.getState(), { chatId: this.chatId });
+  }
+  async setState(state, result) {
+    await super.setState(state, result);
+    const id = state && state.chatId;
+    if (!id || this.chatId === id) return;
+    try {
+      await this.loadChat(id, { ifUnused: true });
+    } catch (_) {
+    }
+  }
+  /** Another chat is on screen: have Obsidian save the layout (with getState above). */
+  chatChanged() {
+    const ws = (
+      /** @type {any} */
+      this.app.workspace
+    );
+    if (ws.requestSaveLayout) ws.requestSaveLayout();
+  }
   async onOpen() {
     const root = this.contentEl;
     root.empty();
@@ -5500,13 +5885,27 @@ var _ChatView = class _ChatView extends import_obsidian7.ItemView {
     this.messagesEl.addEventListener("scroll", () => {
       const m = this.messagesEl;
       this.followBottom = m.scrollHeight - m.scrollTop - m.clientHeight < 60;
+      this.updateJump();
     }, { passive: true });
+    root.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || !this.abort) return;
+      e.preventDefault();
+      e.stopPropagation();
+      this.stop();
+    });
     this.messagesEl.on("click", "a.internal-link", (evt, a) => {
       evt.preventDefault();
       const href = a.getAttr("data-href") || a.getAttr("href");
       if (href) this.app.workspace.openLinkText(href, "", evt.ctrlKey || evt.metaKey);
     });
     const footer = root.createDiv({ cls: "vco-footer" });
+    this.jumpBtn = footer.createEl("button", { cls: "vco-jump vco-hidden", attr: { "aria-label": "Jump to the latest message" } });
+    try {
+      (0, import_obsidian7.setIcon)(this.jumpBtn, "arrow-down");
+    } catch (_) {
+      this.jumpBtn.setText("\u2193");
+    }
+    this.jumpBtn.onclick = () => this.scrollDown(true);
     const toggles = footer.createDiv({ cls: "vco-toggles" });
     const vaultLbl = toggles.createEl("label");
     const vaultCb = vaultLbl.createEl("input", { type: "checkbox" });
@@ -5578,7 +5977,7 @@ var _ChatView = class _ChatView extends import_obsidian7.ItemView {
     attachBtn.onclick = () => fileInput.click();
     this.inputEl = inputRow.createEl("textarea", {
       cls: "vco-input",
-      attr: { placeholder: "Ask about your vault\u2026", title: "Enter to send, Shift+Enter for a new line. Paste or drop images to include them.", rows: "2" }
+      attr: { placeholder: "Ask about your vault\u2026", title: "Enter to send, Shift+Enter for a new line, Esc to stop an answer. Paste or drop images to include them.", rows: "2" }
     });
     this.defaultPlaceholder = this.inputEl.placeholder;
     this.inputEl.addEventListener("paste", (e) => {
@@ -5727,6 +6126,8 @@ var _ChatView = class _ChatView extends import_obsidian7.ItemView {
   }
   showEmptyState() {
     this.messagesEl.empty();
+    this.followBottom = true;
+    this.updateJump();
     const e = this.messagesEl.createDiv({ cls: "vco-empty" });
     if (!this.plugin.isConfigured()) {
       e.addClass("vco-setup");
@@ -5750,7 +6151,7 @@ var _ChatView = class _ChatView extends import_obsidian7.ItemView {
     const remote = this.plugin.isCloudRef(ref);
     const where = this.plugin.isOllamaCloudRef(ref) ? "Ollama's cloud (ollama.com) \u{1F310}" : remote ? `${this.plugin.getProvider(parseRef(ref).pid).name} (remote server) \u{1F310}` : "your local model";
     e.createEl("p", { text: `Ask anything about your notes. Relevant excerpts are retrieved from your vault and sent to ${where}.` });
-    e.createEl("p", { cls: "vco-hint", text: "Enter to send \xB7 Shift+Enter for a new line \xB7 paste or drop images to include them" });
+    e.createEl("p", { cls: "vco-hint", text: "Enter to send \xB7 Shift+Enter for a new line \xB7 Esc to stop \xB7 paste or drop images to include them" });
     if (!this.plugin.stats().files) e.createEl("p", { text: this.plugin.settings.autoIndex ? "Your vault is being indexed. This happens once; after that, changed notes update by themselves." : 'Your vault is not indexed yet. Run "Update index" from the command palette, or turn on "Keep index up to date automatically" in settings.', cls: "vco-warn" });
   }
   reset() {
@@ -5758,6 +6159,7 @@ var _ChatView = class _ChatView extends import_obsidian7.ItemView {
     this.conv = newConversation();
     this.lastTurn = null;
     this.showEmptyState();
+    this.chatChanged();
   }
   /** Put text in the input (from the editor's selection actions) and optionally send it. */
   askWith(text, { send = false } = {}) {
@@ -5768,10 +6170,21 @@ var _ChatView = class _ChatView extends import_obsidian7.ItemView {
     if (send) this.send();
   }
   /* ------------------------------ @ mentions ------------------------------ */
-  /** Notes, canvases, PDFs, bases and folders that can be mentioned. */
+  /** Notes, canvases, PDFs and bases that can be mentioned (last opened first, then last changed), and folders. */
   mentionItems() {
     const out = [];
-    for (const f of this.app.vault.getFiles()) {
+    const ws = (
+      /** @type {any} */
+      this.app.workspace
+    );
+    const opened = new Map((ws.getLastOpenFiles ? ws.getLastOpenFiles() : []).map((path, i) => [path, i]));
+    const rank = /* @__PURE__ */ __name((f) => opened.get(f.path) ?? Infinity, "rank");
+    const files = this.app.vault.getFiles().slice().sort((a, b) => {
+      const x = rank(a);
+      const y = rank(b);
+      return x === y ? b.stat.mtime - a.stat.mtime : x - y;
+    });
+    for (const f of files) {
       const kind = fileKind(f);
       if (!kind || kind === "image" || this.plugin.isExcluded(f.path)) continue;
       out.push({ label: kind === "note" ? f.basename : f.name, path: f.path, kind, link: kind === "note" ? this.app.metadataCache.fileToLinktext(f, "") : f.path });
@@ -5871,6 +6284,7 @@ var _ChatView = class _ChatView extends import_obsidian7.ItemView {
     if (!conv.chatId) {
       conv.chatId = newChatId();
       conv.chatCreated = Date.now();
+      this.chatChanged();
     }
     if (user) conv.transcript.push(user);
     if (assistant) conv.transcript.push(assistant);
@@ -5897,9 +6311,15 @@ var _ChatView = class _ChatView extends import_obsidian7.ItemView {
       console.warn("[vault-chat] saving the chat failed", e);
     }
   }
-  /** Show a saved chat and continue it. */
-  async loadChat(id) {
+  /**
+   * Show a saved chat and continue it. ifUnused: not if a conversation was started meanwhile.
+   * @param {string} id
+   * @param {{ ifUnused?: boolean }} [opts]
+   */
+  async loadChat(id, { ifUnused = false } = {}) {
+    const before = this.conv;
     const chat = await this.plugin.chats.load(id);
+    if (ifUnused && (this.conv !== before || this.abort || this.messagesEl.querySelector(".vco-msg"))) return;
     this.reset();
     const conv = this.conv;
     conv.chatId = chat.id;
@@ -5915,6 +6335,7 @@ var _ChatView = class _ChatView extends import_obsidian7.ItemView {
       await this.renderSaved(m);
     }
     if (!this.transcript.length) this.showEmptyState();
+    this.chatChanged();
     this.scrollDown(true);
   }
   async renderSaved(m) {
@@ -6122,8 +6543,12 @@ var _ChatView = class _ChatView extends import_obsidian7.ItemView {
   scrollDown(force = false) {
     const m = this.messagesEl;
     if (force) this.followBottom = true;
-    if (this.followBottom === false) return;
-    m.scrollTop = m.scrollHeight;
+    if (this.followBottom !== false) m.scrollTop = m.scrollHeight;
+    this.updateJump();
+  }
+  /** The button to the newest message shows while you're scrolled up. */
+  updateJump() {
+    if (this.jumpBtn) this.jumpBtn.toggleClass("vco-hidden", this.followBottom !== false);
   }
   /**
    * What the user is looking at in the main area: the file, plus text selected in a note or
@@ -6731,9 +7156,37 @@ You: ${ans}`;
       }, "ask");
       return { ask: ask2, check, signal };
     }, "begin");
+    const found = { register: new SourceRegister(), subs: [], seg: null };
+    const attempt = /* @__PURE__ */ __name(async (job) => {
+      try {
+        await job();
+      } catch (e) {
+        status.remove();
+        const why = e.name === "AbortError" ? a.body.createDiv({ cls: "vco-pending", text: "(stopped)" }) : a.body.createDiv({ cls: "vco-error", text: `Error: ${e.message}` });
+        if (e.name !== "AbortError") console.error("[vault-chat] research", e);
+        if (this.messagesEl.lastElementChild !== a.wrap || this.conv !== conv) return;
+        const bar = this.answerBar(a.wrap);
+        this.offerRetry(bar, turn);
+        if (!found.subs.some((x) => x.notes.length)) return;
+        const write = this.answerButton(bar, "file-text", "Write the report with what's found", () => {
+          if (this.abort || this.conv !== conv) return;
+          this.clearRetry();
+          why.remove();
+          const run = begin();
+          attempt(() => this.writeResearchReport(a, question, found, run, conv));
+        });
+        this.lastTurn.buttons.push(write);
+      } finally {
+        if (this.abort === ctrl) {
+          this.abort = null;
+          this.sendBtn.setText("Send");
+        }
+        this.scrollDown();
+      }
+    }, "attempt");
     const { ask } = begin();
     const max = Math.max(2, Math.min(8, Number(p.settings.researchQuestions) || 5));
-    try {
+    await attempt(async () => {
       const today = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
       const started = Date.now();
       let draft = "";
@@ -6765,22 +7218,9 @@ You: ${ans}`;
         return;
       }
       const run = begin();
-      await this.runResearch(a, question, choice, run, conv);
-    } catch (e) {
-      status.remove();
-      if (e.name === "AbortError") a.body.createDiv({ cls: "vco-pending", text: "(stopped)" });
-      else {
-        a.body.createDiv({ cls: "vco-error", text: `Error: ${e.message}` });
-        console.error("[vault-chat] research", e);
-      }
-      if (this.messagesEl.lastElementChild === a.wrap) this.offerRetry(this.answerBar(a.wrap), turn);
-    } finally {
-      if (this.abort === ctrl) {
-        this.abort = null;
-        this.sendBtn.setText("Send");
-      }
-      this.scrollDown();
-    }
+      await this.gatherResearch(a, choice, run, found);
+      await this.writeResearchReport(a, question, found, run, conv);
+    });
   }
   /** The plan as an editable card. Resolves { plan, web, vault } on Start, null on Cancel. */
   showResearchPlan(a, question, plan) {
@@ -6844,9 +7284,14 @@ You: ${ans}`;
       };
     });
   }
-  async runResearch(a, question, { plan, web, vault }, { ask, check, signal }, conv) {
+  /**
+   * Search and read for each sub-question; the notes go in found.subs as they're made. The model
+   * works on one source at a time while the pages it needs next are loading. A source whose notes
+   * fail is skipped; only when the model fails several times in a row does the run end.
+   */
+  async gatherResearch(a, { plan, web, vault }, { ask, check, signal }, found) {
     const p = this.plugin;
-    const register = new SourceRegister();
+    const { register } = found;
     const vt = new VaultTools(p);
     vt.signal = signal;
     const acts = a.body.createDiv({ cls: "vco-actions" });
@@ -6860,80 +7305,138 @@ You: ${ans}`;
     const vaultHits = Math.max(1, Math.min(10, Number(p.settings.researchVaultHits) || 4));
     const srcChars = Math.max(3e3, Math.min(24e3, Math.round((Number(p.settings.numCtx) || 32768) * 0.55 * 3.5)));
     const seenUrls = /* @__PURE__ */ new Set();
-    const findings = [];
-    for (let i = 0; i < plan.length; i++) {
-      const sub2 = plan[i];
-      const tag = `${i + 1}/${plan.length}`;
-      const notes = [];
-      const extract = /* @__PURE__ */ __name(async (label, text2, nums) => {
-        const out = await ask(RESEARCH_EXTRACT_PROMPT(sub2.q, label, text2.slice(0, srcChars), nums), { think: false, maxTokens: 500 });
-        if (out && !/^\W*NONE\W*$/i.test(out) && !/^\W*NONE\b/.test(out)) notes.push(out);
-      }, "extract");
-      if (vault) {
-        step(`${tag} Searching your vault: ${sub2.q}`);
-        const hits = await orStopped(p.search(sub2.q, vaultHits, { relevance: "balanced", perNote: 2 }), signal);
-        if (hits.length) {
-          const blocks = hits.map((h) => {
-            const n = register.add({ path: h.path, heading: h.heading, kind: h.kind, text: h.text, score: h.score, via: "researched" });
-            return { n, text: `[${n}] ${h.path}${h.heading ? " > " + h.heading : ""}
-${h.text}` };
-          });
-          step(`${tag} Reading ${hits.length} excerpt${hits.length > 1 ? "s" : ""} from your vault\u2026`);
-          await extract("excerpts from the user's notes", blocks.map((b) => b.text).join("\n\n"), blocks.map((b) => `[${b.n}]`).join(", "));
-          done(`${tag} Vault: ${hits.length} excerpt${hits.length > 1 ? "s" : ""} for \u201C${sub2.q}\u201D`);
-        } else done(`${tag} Vault: nothing relevant for \u201C${sub2.q}\u201D`);
-      }
-      if (web) {
-        step(`${tag} Searching the web: ${sub2.search}`);
-        let results = [];
-        let via = "";
+    let failures = 0;
+    const tryAsk = /* @__PURE__ */ __name(async (content, opts, what) => {
+      for (let attempt = 1; ; attempt++) {
         try {
-          ({ results, via } = await orStopped(vt.searchWith(sub2.search, false), signal));
+          const out = await ask(content, opts);
+          failures = 0;
+          return out;
         } catch (e) {
           check();
-          done(`${tag} Web search failed: ${e.message}`, "error");
+          if (attempt === 1) continue;
+          done(`${what}: the model call failed (${e.message})`, "error");
+          if (++failures >= 3) throw e;
+          return null;
         }
-        results = results.filter((r) => /^https?:\/\//i.test(r.url) && !seenUrls.has(r.url));
-        done(`${tag} Searched the web for \u201C${sub2.search}\u201D${via}: ${results.length} result${results.length === 1 ? "" : "s"}`);
-        let read = 0;
-        for (const r of results) {
-          if (read >= webPages) break;
-          check();
-          seenUrls.add(r.url);
-          let host = r.url;
+      }
+    }, "tryAsk");
+    try {
+      for (const { q } of plan) found.subs.push({ q, notes: [], text: null });
+      for (let i = 0; i < plan.length; i++) {
+        const sub = plan[i];
+        const tag = `${i + 1}/${plan.length}`;
+        const { notes } = found.subs[i];
+        const extract = /* @__PURE__ */ __name(async (label, text2, nums) => {
+          const out = await tryAsk(RESEARCH_EXTRACT_PROMPT(sub.q, label, text2.slice(0, srcChars), nums), { think: false, maxTokens: 500 }, `${tag} Taking notes`);
+          if (out && !/^\W*NONE\b/i.test(out)) notes.push(out);
+          return out !== null;
+        }, "extract");
+        const searching = web ? this.researchPages(vt, sub.search, webPages, seenUrls, signal) : null;
+        if (vault) {
+          step(`${tag} Searching your vault: ${sub.q}`);
+          let hits = [];
           try {
-            host = new URL(r.url).hostname.replace(/^www\./, "");
-          } catch (_) {
-          }
-          step(`${tag} Reading ${host}\u2026`);
-          let page;
-          try {
-            page = await orStopped(vt.fetchPage(r.url), signal);
+            hits = await orStopped(p.search(sub.q, vaultHits, { relevance: "balanced", perNote: 2 }), signal);
           } catch (e) {
             check();
-            done(`${tag} Couldn't read ${host}: ${e.message}`, "error");
-            continue;
+            done(`${tag} Vault search failed: ${e.message}`, "error");
           }
-          read++;
-          const n = register.add({ url: page.u, title: page.title || r.title, text: page.text.slice(0, 2e3), via: "researched" });
-          step(`${tag} Taking notes from ${host}\u2026`);
-          const before = notes.length;
-          await extract(`[${n}] ${page.title || r.title} (${page.u})`, page.text, `[${n}]`);
-          done(`${tag} Read ${host}${notes.length > before ? "" : " (nothing relevant)"}`);
+          if (hits.length) {
+            const blocks = hits.map((h) => {
+              const n = register.add({ path: h.path, heading: h.heading, kind: h.kind, text: h.text, score: h.score, via: "researched" });
+              return { n, text: `[${n}] ${h.path}${h.heading ? " > " + h.heading : ""}
+${h.text}` };
+            });
+            step(`${tag} Reading ${hits.length} excerpt${hits.length > 1 ? "s" : ""} from your vault\u2026`);
+            await extract("excerpts from the user's notes", blocks.map((b) => b.text).join("\n\n"), blocks.map((b) => `[${b.n}]`).join(", "));
+            done(`${tag} Vault: ${hits.length} excerpt${hits.length > 1 ? "s" : ""} for \u201C${sub.q}\u201D`);
+          } else done(`${tag} Vault: nothing relevant for \u201C${sub.q}\u201D`);
         }
+        if (searching) {
+          step(`${tag} Searching the web: ${sub.search}`);
+          const { count, via, error, next } = await orStopped(searching, signal);
+          if (error) done(`${tag} Web search failed: ${error.message}`, "error");
+          else done(`${tag} Searched the web for \u201C${sub.search}\u201D${via}: ${count} result${count === 1 ? "" : "s"}`);
+          for (let item = next(); item; item = next()) {
+            const { r, host } = item;
+            step(`${tag} Reading ${host}\u2026`);
+            const { page, error: failed } = await orStopped(item.loading, signal);
+            if (!page) {
+              done(`${tag} Couldn't read ${host}: ${failed.message}`, "error");
+              continue;
+            }
+            const n = register.add({ url: page.u, title: page.title || r.title, text: page.text.slice(0, 2e3), via: "researched" });
+            step(`${tag} Taking notes from ${host}\u2026`);
+            const before = notes.length;
+            const ok = await extract(`[${n}] ${page.title || r.title} (${page.u})`, page.text, `[${n}]`);
+            if (ok) done(`${tag} Read ${host}${notes.length > before ? "" : " (nothing relevant)"}`);
+          }
+        }
+        check();
+        const text = notes.join("\n");
+        if (text.length > 1800) {
+          step(`${tag} Summing up: ${sub.q}`);
+          found.subs[i].text = await tryAsk(RESEARCH_CONDENSE_PROMPT(sub.q, text), { think: false, maxTokens: 400 }, `${tag} Summing up`);
+        }
+        found.subs[i].text = found.subs[i].text || text.slice(0, 4e3) || "(No relevant information found.)";
       }
-      check();
-      let text = notes.join("\n");
-      if (!text) text = "(No relevant information found.)";
-      else if (text.length > 1800) {
-        step(`${tag} Summing up: ${sub2.q}`);
-        text = await ask(RESEARCH_CONDENSE_PROMPT(sub2.q, text), { think: false, maxTokens: 400 });
-      }
-      findings.push(`### ${sub2.q}
-${text}`);
+    } finally {
+      status.remove();
     }
+  }
+  /**
+   * Search the web and start loading the first `want` pages at once. next() gives the pages in
+   * the order of the results, as { r, host, loading: Promise<{ page?, error? }> }; for each one
+   * that couldn't be read, another result is loaded. Never rejects.
+   */
+  async researchPages(vt, query, want, seenUrls, signal) {
+    let results = [];
+    let via = "";
+    let error = null;
+    try {
+      ({ results, via } = await vt.searchWith(query, false));
+    } catch (e) {
+      error = e;
+    }
+    results = results.filter((r) => /^https?:\/\//i.test(r.url) && !seenUrls.has(r.url));
+    const count = results.length;
+    const queue = [];
+    const load = /* @__PURE__ */ __name(() => {
+      if (signal.aborted) return;
+      let r = results.shift();
+      while (r && seenUrls.has(r.url)) r = results.shift();
+      if (!r) return;
+      seenUrls.add(r.url);
+      let host = r.url;
+      try {
+        host = new URL(r.url).hostname.replace(/^www\./, "");
+      } catch (_) {
+      }
+      const loading = vt.fetchPage(r.url).then((page) => ({ page }), (e) => {
+        load();
+        return { error: e };
+      });
+      queue.push({ r, host, loading });
+    }, "load");
+    for (let i = 0; i < want; i++) load();
+    return { count, via, error, next: /* @__PURE__ */ __name(() => queue.shift(), "next") };
+  }
+  /** The report from what was gathered, also when that was stopped halfway. */
+  async writeResearchReport(a, question, found, { ask, signal }, conv) {
+    const p = this.plugin;
+    const { register } = found;
+    if (found.seg) found.seg.remove();
+    const findings = found.subs.map((x) => `### ${x.q}
+${x.text || x.notes.join("\n").slice(0, 4e3) || "(Not researched.)"}`);
+    const status = a.body.createDiv({ cls: "vco-pending vco-live" });
+    const step = /* @__PURE__ */ __name((text) => {
+      status.setText(text);
+      this.scrollDown();
+    }, "step");
     step("Writing the report\u2026");
     const seg = a.body.createDiv({ cls: "vco-seg markdown-rendered" });
+    found.seg = seg;
     let md = "";
     const queue = this.answerQueue();
     const schedule = /* @__PURE__ */ __name(() => queue.request(() => ({ el: seg, text: md })), "schedule");
@@ -6961,38 +7464,41 @@ ${text}`);
       }
     }, "onPiece");
     let report;
-    if (!thinkingOn) report = await ask(prompt, { think: false }, onPiece);
-    else if (mode === "full") report = await ask(prompt, {}, onPiece);
-    else {
-      sub = new AbortController();
-      const parent = signal;
-      parent.addEventListener("abort", () => sub.abort(), { once: true });
-      try {
-        report = await ask(prompt, { think: true, signal: sub.signal }, onPiece);
-      } catch (e) {
-        if (!cut || parent.aborted) throw e;
-      }
-      if (cut) {
-        const notes = reasoning();
-        md = `<think>${notes}
+    try {
+      if (!thinkingOn) report = await ask(prompt, { think: false }, onPiece);
+      else if (mode === "full") report = await ask(prompt, {}, onPiece);
+      else {
+        sub = new AbortController();
+        const parent = signal;
+        parent.addEventListener("abort", () => sub.abort(), { once: true });
+        try {
+          report = await ask(prompt, { think: true, signal: sub.signal }, onPiece);
+        } catch (e) {
+          if (!cut || parent.aborted) throw e;
+        }
+        if (cut) {
+          const notes = reasoning();
+          md = `<think>${notes}
 
 (Thinking cut short here to save time.)</think>`;
-        await render();
-        step("Writing the report\u2026");
-        report = await ask(`${prompt}
+          await render();
+          step("Writing the report\u2026");
+          report = await ask(`${prompt}
 
 Your notes from thinking about this report so far (use them; don't repeat them):
 ${notes}`, { think: false }, (piece) => {
-          md += piece;
-          status.hide();
-          schedule();
-        });
+            md += piece;
+            status.hide();
+            schedule();
+          });
+        }
       }
+    } finally {
+      status.remove();
     }
     const thought = reasoning();
     md = (thought ? `<think>${thought}</think>` : "") + report;
     await render(true);
-    status.remove();
     const used = this.usedSources(report, register, [], null);
     if (used.any) this.renderSources(a.wrap, used);
     this.linkCitations(a.body, register);
@@ -7237,8 +7743,11 @@ var _VaultChatSettingTab = class _VaultChatSettingTab extends import_obsidian8.P
     this.plugin = plugin;
     this.refreshing = false;
     this.loadedOnce = false;
+    this.shown = false;
+    this.openSections = /* @__PURE__ */ new Set(["Model providers", "Models"]);
   }
   hide() {
+    this.shown = false;
     this.loadedOnce = false;
   }
   /** Reload every provider's model list, then re-check setup. */
@@ -7548,10 +8057,36 @@ var _VaultChatSettingTab = class _VaultChatSettingTab extends import_obsidian8.P
       this.display();
     }));
   }
+  /** Draw the page; when it was open already, at the same place and with the same sections open. */
   display() {
     const { containerEl } = this;
-    const p = this.plugin;
+    const top = this.shown ? containerEl.scrollTop : 0;
+    this.shown = true;
     containerEl.empty();
+    this.renderAll(containerEl);
+    this.foldSections(containerEl);
+    containerEl.scrollTop = top;
+  }
+  /** Put everything from each h3 up to the next one in a section that can be closed. */
+  foldSections(containerEl) {
+    let body = null;
+    for (const el of Array.from(containerEl.children)) {
+      if (el.tagName === "H3") {
+        const name = el.textContent;
+        const box = containerEl.createEl("details", { cls: "vco-section" });
+        containerEl.insertBefore(box, el);
+        box.open = this.openSections.has(name);
+        box.addEventListener("toggle", () => {
+          if (box.open) this.openSections.add(name);
+          else this.openSections.delete(name);
+        });
+        box.createEl("summary").appendChild(el);
+        body = box.createDiv({ cls: "vco-section-body" });
+      } else if (body) body.appendChild(el);
+    }
+  }
+  renderAll(containerEl) {
+    const p = this.plugin;
     const text = /* @__PURE__ */ __name((name, desc, key, opts = {}) => textSetting(containerEl, p, name, desc, key, opts), "text");
     this.renderProvidersSection(containerEl);
     this.renderModelsSection(containerEl);
@@ -7749,7 +8284,7 @@ var _VaultChatSettingTab = class _VaultChatSettingTab extends import_obsidian8.P
       t.inputEl.addEventListener("change", rerun);
       t.inputEl.rows = 3;
     });
-    new import_obsidian8.Setting(containerEl).setName("Compact index").setDesc("Save vectors as 8-bit numbers: the saved index is about 4\xD7 smaller and loads faster, with practically the same search results. Applies the next time the index is saved.").addToggle((t) => t.setValue(p.settings.indexQuantize !== "f32").onChange(async (v) => {
+    new import_obsidian8.Setting(containerEl).setName("Compact index").setDesc("Keep vectors as 8-bit numbers: a quarter of the memory and disk space, with practically the same search results. Turning it off needs an index rebuild to get exact vectors back.").addToggle((t) => t.setValue(p.settings.indexQuantize !== "f32").onChange(async (v) => {
       p.settings.indexQuantize = v ? "int8" : "f32";
       await p.saveSettings();
     }));
@@ -8068,8 +8603,7 @@ var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian9.Plugin {
     }
   }
   /**
-   * Save the index soon. Saving writes the whole index, which in a large vault takes a moment and
-   * briefly holds up Obsidian, so updates while you type are saved at most every 30 seconds.
+   * Save the index soon: updates while you type are saved at most every 30 seconds.
    */
   saveIndexSoon() {
     if (this.saveTimer) return;
@@ -8122,11 +8656,10 @@ var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian9.Plugin {
   async saveSettings() {
     await this.saveData(settingsToSave(this.settings, DEFAULT_SETTINGS));
   }
-  get indexPath() {
-    return (0, import_obsidian9.normalizePath)(`${this.manifest.dir}/index.json`);
-  }
-  get indexBinPath() {
-    return (0, import_obsidian9.normalizePath)(`${this.manifest.dir}/index.bin`);
+  /** The saved index on disk (made when first needed). */
+  get indexStore() {
+    if (!this._indexStore) this._indexStore = new IndexStore(this.app.vault.adapter, (0, import_obsidian9.normalizePath)(this.manifest.dir));
+    return this._indexStore;
   }
   /** Open (or show) the chat panel; returns its ChatView. */
   async activateView() {
@@ -8261,86 +8794,39 @@ var _VaultChatPlugin = class _VaultChatPlugin extends import_obsidian9.Plugin {
   }
   /* ---------------------------- index I/O ---------------------------- */
   async loadIndex() {
+    let migrate = false;
     try {
-      const adapter = this.app.vault.adapter;
-      if (!await adapter.exists(this.indexPath)) return;
-      const raw = JSON.parse(await adapter.read(this.indexPath));
-      let rows = null;
-      if (raw.version === 2) {
-        if (!await adapter.exists(this.indexBinPath)) throw new Error("index.bin is missing");
-        const bin = decodeVectors(await adapter.readBinary(this.indexBinPath));
-        if (bin.token !== raw.token) throw new Error("index.json and index.bin are from different saves");
-        rows = bin.rows;
-      } else if (raw.version !== 1) {
-        return;
-      }
-      let r = 0;
-      const files = {};
-      for (const [path, f] of Object.entries(raw.files || {})) {
-        files[path] = {
-          mtime: f.mtime,
-          kind: f.kind || "note",
-          noText: !!f.noText,
-          quick: !!f.quick,
-          // Version 1 kept each vector as base64 in the JSON; version 2 keeps them in order in index.bin.
-          chunks: f.chunks.map((c) => ({ heading: c.heading, text: c.text, vec: rows ? rows[r++] : b64ToF32(c.vec) }))
-        };
-      }
-      if (rows && r !== rows.length) throw new Error(`index.bin has ${rows.length} vectors for ${r} chunks`);
-      this.index = { version: INDEX_VERSION, embedModel: raw.embedModel, files, imageDescs: raw.imageDescs || {} };
+      const saved = await this.indexStore.load();
+      if (!saved) return;
+      migrate = saved.migrate;
+      for (const f of Object.values(saved.files)) for (const c of f.chunks) c.vec = this.packVec(c.vec);
+      this.index = { version: INDEX_VERSION, embedModel: saved.embedModel, files: saved.files, imageDescs: saved.imageDescs };
       this.flat = null;
       this.setStatus(this.statusLine());
-      if (raw.version === 1) await this.saveIndex();
     } catch (e) {
       console.error("[vault-chat] failed to load index", e);
       new import_obsidian9.Notice("Vault chat: could not load the saved index, it will be rebuilt.");
     }
+    if (migrate) try {
+      await this.saveIndex();
+    } catch (e) {
+      console.warn("[vault-chat] converting the index failed, trying again with the next save", e);
+    }
   }
-  /**
-   * Save the index: chunk text and file info in index.json, vectors in index.bin (int8 by default,
-   * a quarter of the size of float32 with practically the same search results). Both carry the
-   * same random token so a half-finished save is detected on load.
-   */
+  /** Save what changed in the index since the last save (see IndexStore). One save at a time. */
   saveIndex() {
     if (this.saveTimer) {
       window.clearTimeout(this.saveTimer);
       this.saveTimer = null;
     }
-    const run = (this.saveChain || Promise.resolve()).then(() => this.writeIndex());
+    const run = (this.saveChain || Promise.resolve()).then(() => this.indexStore.save(this.index, this.settings.indexQuantize === "f32" ? "f32" : "int8"));
     this.saveChain = run.catch(() => {
     });
     return run;
   }
-  async writeIndex() {
-    const entries = Object.entries(this.index.files);
-    const parts = [];
-    const vecs = [];
-    let dims = 0;
-    let slice = Date.now();
-    for (const [path, f] of entries) {
-      const chunks = f.chunks.filter((c) => c.vec && c.vec.length);
-      for (const c of chunks) {
-        if (!dims) dims = c.vec.length;
-        if (c.vec.length !== dims) throw new Error("The index has vectors of different sizes; rebuild it from scratch.");
-        vecs.push(c.vec);
-      }
-      parts.push(`${JSON.stringify(path)}:${JSON.stringify({
-        mtime: f.mtime,
-        kind: f.kind || "note",
-        noText: f.noText || void 0,
-        quick: f.quick || void 0,
-        chunks: chunks.map((c) => ({ heading: c.heading, text: c.text }))
-      })}`);
-      if (Date.now() - slice > 12) {
-        await new Promise((r) => setTimeout(r, 0));
-        slice = Date.now();
-      }
-    }
-    const token = Math.floor(Math.random() * 4294967295) >>> 0;
-    const quant = this.settings.indexQuantize === "f32" ? "f32" : "int8";
-    await this.app.vault.adapter.writeBinary(this.indexBinPath, encodeVectors(vecs, dims, quant, token));
-    const head = JSON.stringify({ version: INDEX_VERSION, token, dims, quant, embedModel: this.index.embedModel, imageDescs: this.index.imageDescs || {} });
-    await this.app.vault.adapter.write(this.indexPath, `${head.slice(0, -1)},"files":{${parts.join(",")}}}`);
+  /** A vector as it's kept in the index: 8-bit numbers (a quarter of the memory) unless turned off. */
+  packVec(v) {
+    return this.settings.indexQuantize === "f32" ? v : quantizeVec(v);
   }
   /* ------------------------------ models ----------------------------- */
   async embed(texts) {
@@ -8897,7 +9383,7 @@ Is Ollama running and is "${this.settings.embedModel}" pulled?`, 1e4);
     await this.embedInParallel(items, (batch, vecs) => {
       batch.forEach((x, i) => {
         if (this.index.files[x.file.path] && !this.index.files[x.file.path].quick) return;
-        this.index.files[x.file.path] = { mtime: x.file.stat.mtime, kind: x.kind, quick: true, chunks: [Object.assign({ vec: vecs[i] }, x.chunk)] };
+        this.index.files[x.file.path] = { mtime: x.file.stat.mtime, kind: x.kind, quick: true, chunks: [Object.assign({ vec: this.packVec(vecs[i]) }, x.chunk)] };
       });
       done += batch.length;
       this.touchFlat();
@@ -8941,7 +9427,7 @@ Is Ollama running and is "${this.settings.embedModel}" pulled?`, 1e4);
         mtime: job.file.stat.mtime,
         kind: job.kind,
         noText: job.noText || void 0,
-        chunks: job.chunks.map((c, i) => ({ heading: c.heading, text: c.text, vec: job.vecs[i] }))
+        chunks: job.chunks.map((c, i) => ({ heading: c.heading, text: c.text, vec: this.packVec(job.vecs[i]) }))
       };
       done++;
       doneW += (job.w || 0) - (job.credited || 0);
@@ -9178,6 +9664,10 @@ ${desc}`;
       }
       this.flat = flat;
       this.flatVecs = flat.map((c) => c.vec);
+      this.flatInv = Float32Array.from(flat, ({ chunk: c }) => {
+        if (c.inv === void 0) c.inv = c.vec instanceof Int8Array ? invNorm(c.vec) : 1;
+        return c.inv;
+      });
     }
     return this.flat;
   }
@@ -9195,7 +9685,7 @@ ${desc}`;
     let missing = 0;
     for (const k of keys) if (!kw.has(k)) missing++;
     if (missing <= 2e3) {
-      await kw.sync(keys, (c) => this.keywordText(c, flat));
+      if (!await kw.sync(keys, (c) => this.keywordText(c, flat), { rest: breather(), isStale: /* @__PURE__ */ __name(() => this.flat !== flat, "isStale") })) return null;
       this.kwFor = flat;
       return kw;
     }
@@ -9225,7 +9715,7 @@ ${chunk.text === NAME_ONLY ? "" : chunk.text}`;
       for (; ; ) {
         const target = this.getFlat();
         const ok = await this.kw.sync(target.map((f) => f.chunk), (c) => this.keywordText(c, target), {
-          yieldFn: /* @__PURE__ */ __name(() => new Promise((r) => window.setTimeout(r, 0)), "yieldFn"),
+          rest: breather(),
           isStale: /* @__PURE__ */ __name(() => this.flat !== target, "isStale")
         });
         if (ok && this.flat === target) {
@@ -9299,7 +9789,7 @@ ${chunk.text === NAME_ONLY ? "" : chunk.text}`;
     if (kwIndex && this.kwFor !== flat) kwIndex = null;
     if (!flat.length) return empty;
     const mask = this.filterMask(flat, filters);
-    const vec = scoreVectors(qv, this.flatVecs, mask);
+    const vec = scoreVectors(qv, this.flatVecs, mask, this.flatInv);
     const kw = kwIndex ? kwIndex.score(query, mask) : null;
     const rerankOn = !!s.rerankModel;
     const pool = Math.max(k * (perNote > 0 ? 4 : 2), rerankOn ? Number(s.rerankCandidates) || 30 : 0, 20);

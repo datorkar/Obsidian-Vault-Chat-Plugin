@@ -117,22 +117,26 @@ export class ChatHistoryModal extends Modal {
     const search = contentEl.createEl('input', { type: 'search', cls: 'vco-history-search', attr: { placeholder: 'Search chats…' } });
     this.listEl = contentEl.createDiv({ cls: 'vco-history-list' });
     this.chats = await this.plugin.chats.list();
-    search.oninput = () => this.render(search.value);
-    this.render('');
+    let timer = null;
+    search.oninput = () => { window.clearTimeout(timer); timer = window.setTimeout(() => this.render(search.value), 120); };
+    await this.render('');
     search.focus();
   }
 
-  render(q) {
+  /** List the chats that match, by title and by what was said in them. */
+  async render(q) {
     const el = this.listEl;
+    this.query = q;
+    const list = await this.plugin.chats.searchText(q, this.chats);
+    if (this.query !== q) return; // typed on meanwhile
     el.empty();
-    const words = String(q || '').toLowerCase().split(/\s+/).filter(Boolean);
-    const list = this.chats.filter((c) => words.every((w) => String(c.title || '').toLowerCase().includes(w)));
     if (!list.length) { el.createDiv({ cls: 'vco-modal-note', text: this.chats.length ? 'No chats match.' : 'No saved chats yet.' }); return; }
-    for (const c of list) {
+    for (const { chat: c, snippet } of list) {
       const row = el.createDiv({ cls: `vco-history-row${c.id === this.view.chatId ? ' is-current' : ''}` });
       const main = row.createDiv({ cls: 'vco-history-main' });
       main.createDiv({ cls: 'vco-history-title', text: c.title || 'Untitled chat' });
       main.createDiv({ cls: 'vco-history-meta', text: `${new Date(c.updated || c.created || 0).toLocaleString()} · ${c.turns || 0} question${c.turns === 1 ? '' : 's'}` });
+      if (snippet) main.createDiv({ cls: 'vco-history-snippet', text: snippet });
       main.onclick = async () => {
         try { await this.view.loadChat(c.id); this.close(); } catch (e) { new Notice(`Vault chat: couldn't open the chat: ${e.message}`); }
       };
